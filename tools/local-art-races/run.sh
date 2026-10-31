@@ -6,7 +6,7 @@ BUILD=${1:?usage: run.sh BUILD_OUTPUT_ROOT [CASE|all]}
 BUILD=$(CDPATH= cd -- "$BUILD" && pwd)
 CASE=${2:-all}
 case "$CASE" in
-    all|append-coalesce-last-bytes|finish-backpressured-final-frame|stop-duplicate-join|viewport-merge-resize-clamp|sink-swap-generation-handoff|paste-backpressure-head-of-line|paste-writer-exit-without-close) ;;
+    all|append-coalesce-last-bytes|finish-backpressured-final-frame|stop-duplicate-join|viewport-merge-resize-clamp|sink-swap-generation-handoff|paste-backpressure-head-of-line|paste-writer-exit-without-close|queue-close-single-notify-two-producers|reader-worker-writer-three-way-wedge|stop-before-finish-drops-finish|finish-then-stop-clean-exit|client-handoff-post-handoff-delivery|republish-carries-dirty-after-consume) ;;
     *) printf '%s\n' "unknown case: $CASE" >&2; exit 2 ;;
 esac
 DEX=$BUILD/build/base/dex/classes.dex

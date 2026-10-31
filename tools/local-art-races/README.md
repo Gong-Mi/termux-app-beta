@@ -112,6 +112,50 @@ if (!mStopped && !mStopRequested.get() && mInputQueue.hasData()) {
 最终屏含 tail），所以本负控证明的是调度/可见性合同失败，不是“FINISH 之后仍永久丢字节”；
 如果 shell 继续运行而不 FINISH，最后一批字节会一直停在队列里等下一次命令。
 
+## 第二轮：上下游 13 例（证据 termux-art-races-r2-01，6 新增合同）
+
+新增 6 例，合计 13 例：9 PASS / 4 FAIL。两条负控均按预期检出（append 复查删除 → FAIL；
+ByteQueue close 改 notifyAll → 队列病例由 FAIL 翻为 PASS，归因钉死在 notify 机制上）。
+
+### 新确认缺陷（3 个 FAIL）
+
+1. **`queue-close-single-notify-two-producers`（FAIL）**：`ByteQueue.close()` 只 `notify()`
+   （`ByteQueue.java:15-18`）。实测：4 KiB 队列写满，两个生产者都 WAITING，`close()` 后
+   p1 退出、p2 永远停住。隔离副本把 `notify()` 改 `notifyAll()` 后同例两生产者都退出（FAIL→PASS）。
+   App 侧可达性：4 KiB 输出队列有两个真实生产者（worker 的 paste 路径、主线程 IME/键盘的
+   `session.write`/`writeCodePoint`），两个都堵在满队列时 close 只放一个；输入队列只有 reader
+   一个写方，双生产者形态在该队列不成立。
+
+2. **`reader-worker-writer-three-way-wedge`（FAIL，上轮下游死锁的上游腿）**：writer 异常
+   退出不关队列 → worker 堵在 paste（持 emulator monitor）→ 生产形态 reader 把 64 KiB 输入队列
+   写满后堵在 `queue.write()`（WAITING，65536 字节）→ FINISH 排在 paste 后永不执行
+   （finishCommands=0、无完成回调）。生产 reader-timeout 路径的等价操作（置 stop 标志 + 关流）
+   之后 reader 仍未退出：`mProcessReaderStopRequested` 只在迭代间检查，堵在 write 里永远看不到；
+   该路径也不关闭输入队列。只有诊断性 `queue.close()` 后 reader 与 FINISH 才双双恢复。
+
+3. **`stop-before-finish-drops-finish`（FAIL）**：`stop()` 置 `mStopRequested` 后，
+   `requestFinish()` 在 `enqueueControl` 入队口被静默丢弃：stopCommands=1、finishCommands=0、
+   无完成回调、无完成横幅。生产代码当前没有 `mParserWorker.stop()` 调用方（grep 仅测试调用），
+   属潜伏生命周期缺口——任何未来的 stop 调用方都会在 finish 之前静默吞掉完成路径。
+
+### 新钉住的正确行为（3 个 PASS）
+
+- **`finish-then-stop-clean-exit`**：FINISH 先到时正常完成一次；其后的 stop() 入队的哨兵
+  不会被已死循环消费，stopCommands=0，完成回调恰好一次。
+- **`client-handoff-post-handoff-delivery`**：worker 卡在 paste 中时 `setClient` 换客户端
+  （镜像 `TerminalSession.updateTerminalSessionClient` 路径，经真实
+  `TerminalSessionClientMainThreadWrapper`），解除卡点后的 text/finish 事件全部只到新客户端
+  （A=0 事件，B=text+finish）。worker 侧 volatile 换路由行为正确。
+- **`republish-carries-dirty-after-consume`**：slot 占用期间 append 只记 dirty 不做快照；
+  消费者 onFrameConsumed 后 republish 帧确实携带被跳过的内容（FIRST+SECOND 均在）。
+
+### 源级缺口（不实跑，如实标注）
+
+- `TerminalEmulator.mClient` 是裸字段（`TerminalEmulator.java:179`），
+  `updateTerminalSessionClient()`（:350-352）从主线程直接写、不持 monitor；而 worker 在
+  `synchronized(mEmulator)` 内回调时读它。写方与读方无 happens-before，属 JMM 形式缺口。
+  本机 ART/arm64 上未构造出确定性读旧值的运行证据，记为待修，不计入运行发现。
+
 ## 边界与未做
 
 - 不证明真实 PTY 设备饱和；`paste-*` 用真实 `ByteQueue` + 显式输出 fixture（无消费者 /

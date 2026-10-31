@@ -71,8 +71,25 @@ CASES = [
     ("paste-writer-exit-without-close",
      "The outbound writer can exit on IOException without closing the session queue; "
      "FINISH must still complete. Contract is expected to be violated here."),
+    ("queue-close-single-notify-two-producers",
+     "ByteQueue.close() must release every producer blocked on a full queue; "
+     "a single notify() strands the others. Contract is expected to be violated."),
+    ("reader-worker-writer-three-way-wedge",
+     "After writer loss the wedged worker leaves the inbound queue full; the "
+     "production-shaped reader blocks in queue.write, the reader-timeout path cannot "
+     "unblock it, and FINISH starves. Contract is expected to be violated."),
+    ("stop-before-finish-drops-finish",
+     "requestFinish after stop() must still complete cleanup/callback; the admission "
+     "gate drops it silently. Contract is expected to be violated."),
+    ("finish-then-stop-clean-exit",
+     "FINISH before stop() completes once; the late stop sentinel is inert."),
+    ("client-handoff-post-handoff-delivery",
+     "After worker.setClient swaps the client, post-handoff text/finish events reach "
+     "only the new client; the old client receives nothing."),
+    ("republish-carries-dirty-after-consume",
+     "When the mailbox slot was occupied during an append, onFrameConsumed must "
+     "trigger a republish whose frame carries the skipped content."),
 ]
-NEG_CASE = "append-coalesce-last-bytes"
 MUTATION_OLD = """            // A concurrent requestAppend() may have been collapsed while we were processing.
             // If input still remains, ensure another append is scheduled.
             if (!mStopped && !mStopRequested.get() && mInputQueue.hasData()) {
@@ -80,6 +97,34 @@ MUTATION_OLD = """            // A concurrent requestAppend() may have been coll
             }"""
 MUTATION_NEW = """            // NEGATIVE CONTROL: the finally-block re-check was removed.
             // A requestAppend() collapsed while mAppendScheduled was still true is lost."""
+
+MUTATION2_OLD = """    public synchronized void close() {
+        mOpen = false;
+        notify();
+    }"""
+MUTATION2_NEW = """    public synchronized void close() {
+        mOpen = false;
+        notifyAll();
+    }"""
+
+# Each control is applied to an isolated copy of the frozen sources; production
+# files are never touched.  expect=FAIL means the mutation must break the named
+# case (the probed code is load-bearing); expect=PASS means the mutation is the
+# candidate fix for the finding and must flip the named case (mechanism proof).
+NEGATIVE_CONTROLS = [
+    {
+        "name": "append-finally-recheck-removed",
+        "file": "com/termux/terminal/TerminalParserWorker.java",
+        "old": MUTATION_OLD, "new": MUTATION_NEW,
+        "case": "append-coalesce-last-bytes", "expect": "FAIL",
+    },
+    {
+        "name": "queue-close-notify-to-notifyall",
+        "file": "com/termux/terminal/ByteQueue.java",
+        "old": MUTATION2_OLD, "new": MUTATION2_NEW,
+        "case": "queue-close-single-notify-two-producers", "expect": "PASS",
+    },
+]
 
 
 def sha_file(path):
@@ -280,7 +325,7 @@ def main():
         "contracts": [{"name": n, "claim": c} for n, c in CASES],
         "build": None,
         "run": None,
-        "negative_control": None,
+        "negative_controls": None,
     }
 
     # Freeze real git blobs, not mutable working-tree source paths.
@@ -329,44 +374,52 @@ def main():
                             [n for n, _ in CASES] if args.case == "all" else [args.case]) else "RUNTIME_FAILED"
 
     if not args.skip_negative_control and args.case == "all":
-        neg = out / "negative-control"
-        nsrc = neg / "src"
-        shutil.copytree(frozen_emulator, nsrc / "terminal-emulator")
-        target = nsrc / "terminal-emulator/com/termux/terminal/TerminalParserWorker.java"
-        text = target.read_text("utf-8")
-        if MUTATION_OLD not in text:
-            report["negative_control"] = {"ok": False, "reason": "mutation anchor not found"}
-        else:
-            target.write_text(text.replace(MUTATION_OLD, MUTATION_NEW, 1), "utf-8")
-            nb = build(out / "build", "neg",
+        controls = []
+        for control in NEGATIVE_CONTROLS:
+            neg = out / ("negative-control-" + control["name"])
+            nsrc = neg / "src"
+            shutil.copytree(frozen_emulator, nsrc / "terminal-emulator")
+            target = nsrc / "terminal-emulator" / control["file"]
+            text = target.read_text("utf-8")
+            entry = {"name": control["name"], "mutation": control["new"].split("\n")[0],
+                     "mutated_file": str(target), "case": control["case"],
+                     "expected_verdict": control["expect"]}
+            if control["old"] not in text:
+                entry.update({"ok": False, "reason": "mutation anchor not found"})
+                controls.append(entry)
+                continue
+            target.write_text(text.replace(control["old"], control["new"], 1), "utf-8")
+            label = "neg-" + control["name"]
+            nb = build(out / "build", label,
                        [nsrc / "terminal-emulator"] + [frozen_view / name for name in VIEW_FILES], driver)
             nrec = None
             if nb["ok"]:
-                nrec = art_run(out, "neg", nb, NEG_CASE, args.timeout)
-            semantic = semantic_outcome(nrec["parsed"], nrec["rc"], [NEG_CASE]) if nrec else False
+                nrec = art_run(out, label, nb, control["case"], args.timeout)
+            semantic = semantic_outcome(nrec["parsed"], nrec["rc"], [control["case"]]) if nrec else False
             neg_result = (nrec["parsed"]["results"][0] if nrec and nrec["parsed"]["results"] else None)
-            report["negative_control"] = {
-                "mutation": "remove processAppend() finally-block scheduleAppendIfNeeded() re-check",
-                "mutated_file": str(target),
-                "base_case": NEG_CASE,
-                "base_verdict": next((r["verdict"] for r in run_rec["parsed"]["results"]
-                                      if r["case"] == NEG_CASE), None),
+            base_verdict = next((r["verdict"] for r in run_rec["parsed"]["results"]
+                                 if r["case"] == control["case"]), None)
+            verdict = neg_result["verdict"] if neg_result else None
+            flipped = verdict == control["expect"] and verdict != base_verdict
+            entry.update({
+                "base_verdict": base_verdict,
                 "compile_ok": nb["ok"],
                 "runtime_started": bool(nrec and nrec["runtime_line"]),
                 "run_rc": nrec["rc"] if nrec else None,
                 "verdict": neg_result,
-                "observations": nrec["parsed"]["observations"].get(NEG_CASE, {}) if nrec else {},
+                "observations": nrec["parsed"]["observations"].get(control["case"], {}) if nrec else {},
                 "run": nrec,
                 "build": {k: v for k, v in nb.items() if k != "source_hashes"} if nb["ok"] else nb,
-                "semantic_rejection": bool(semantic and neg_result and neg_result["verdict"] == "FAIL"),
-                "ok": bool(semantic and neg_result and neg_result["verdict"] == "FAIL"
-                           and any(r["case"] == NEG_CASE and r["verdict"] == "PASS"
-                                   for r in run_rec["parsed"]["results"])),
-            }
+                "semantic_rejection": bool(semantic and verdict == "FAIL"),
+                "ok": bool(semantic and flipped),
+            })
+            controls.append(entry)
+        report["negative_controls"] = controls
         if not args.keep_classes:
-            shutil.rmtree(out / "build/neg/classes", ignore_errors=True)
+            for control in NEGATIVE_CONTROLS:
+                shutil.rmtree(out / "build" / ("neg-" + control["name"]) / "classes", ignore_errors=True)
 
-    if report["negative_control"] is not None and not report["negative_control"].get("ok"):
+    if report["negative_controls"] is not None and not all(c.get("ok") for c in report["negative_controls"]):
         report["status"] = "NEGATIVE_CONTROL_FAILED"
     production_after = sha_file(PARSER_WORKER)
     report["production_parser_worker_sha256_after"] = production_after
@@ -381,11 +434,11 @@ def main():
     for item in response["results"]:
         print("CONTRACT " + item["case"] + " " + item["verdict"])
     print("SUMMARY " + str(response["summary"]))
-    if report["negative_control"] is not None:
-        nc = report["negative_control"]
-        print("NEGATIVE_CONTROL ok=%s semantic_rejection=%s verdict=%s"
-              % (nc.get("ok"), nc.get("semantic_rejection"),
-                 (nc.get("verdict") or {}).get("verdict")))
+    if report["negative_controls"] is not None:
+        for nc in report["negative_controls"]:
+            print("NEGATIVE_CONTROL name=%s ok=%s base=%s verdict=%s"
+                  % (nc.get("name"), nc.get("ok"), nc.get("base_verdict"),
+                     (nc.get("verdict") or {}).get("verdict")))
     print("REPORT=" + str(out / "report.json"))
     sys.exit(0 if report["status"] in ("ALL_PASS", "SEMANTIC_FAIL_PRESENT") else 1)
 

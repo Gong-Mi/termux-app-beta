@@ -47,6 +47,12 @@ public final class ArtRaceProbe {
         run("sink-swap-generation-handoff", only, new Case() { public boolean run() throws Exception { return cSinkHandoff(); } });
         run("paste-backpressure-head-of-line", only, new Case() { public boolean run() throws Exception { return cPasteStall(); } });
         run("paste-writer-exit-without-close", only, new Case() { public boolean run() throws Exception { return cPasteWriterLoss(); } });
+        run("queue-close-single-notify-two-producers", only, new Case() { public boolean run() throws Exception { return cQueueCloseNotify(); } });
+        run("reader-worker-writer-three-way-wedge", only, new Case() { public boolean run() throws Exception { return cThreeWayWedge(); } });
+        run("stop-before-finish-drops-finish", only, new Case() { public boolean run() throws Exception { return cStopDropsFinish(); } });
+        run("finish-then-stop-clean-exit", only, new Case() { public boolean run() throws Exception { return cFinishThenStop(); } });
+        run("client-handoff-post-handoff-delivery", only, new Case() { public boolean run() throws Exception { return cClientHandoff(); } });
+        run("republish-carries-dirty-after-consume", only, new Case() { public boolean run() throws Exception { return cRepublishCarriesDirty(); } });
         System.out.println("SUMMARY total=" + (sPassed + sFailed) + " pass=" + sPassed + " fail=" + sFailed);
         // A failing contract is still a completed probe run: exit 0 only if every case passed.
         System.exit(sFailed == 0 ? 0 : 1);
@@ -623,6 +629,311 @@ public final class ArtRaceProbe {
 
     // ------------------------------------------------------------- fixtures
 
+    /**
+     * ByteQueue.close() uses notify() (single waiter). With two producers parked
+     * on a full queue, one is released and the other stays parked forever.
+     * Contract: close must release every blocked producer. Expected: violated.
+     */
+    private static boolean cQueueCloseNotify() throws Exception {
+        final ByteQueue queue = new ByteQueue(4096);
+        write(queue, repeat('x', 4096));
+        obs("queue_stored_before", stored(queue));
+        CountDownLatch e1 = new CountDownLatch(1);
+        CountDownLatch e2 = new CountDownLatch(1);
+        AtomicBoolean r1 = new AtomicBoolean();
+        AtomicBoolean r2 = new AtomicBoolean();
+        Thread p1 = queueProducer(queue, e1, r1, "queue-producer-1");
+        Thread p2 = queueProducer(queue, e2, r2, "queue-producer-2");
+        p1.start();
+        e1.await(LATCH_MS, TimeUnit.MILLISECONDS);
+        boolean p1Waiting = waitForState(p1, Thread.State.WAITING, LATCH_MS);
+        p2.start();
+        e2.await(LATCH_MS, TimeUnit.MILLISECONDS);
+        boolean p2Waiting = waitForState(p2, Thread.State.WAITING, LATCH_MS);
+        obs("p1_waiting_on_full_queue", p1Waiting);
+        obs("p2_waiting_on_full_queue", p2Waiting);
+        queue.close();
+        p1.join(1500);
+        p2.join(1500);
+        obs("p1_exited_after_close", !p1.isAlive());
+        obs("p2_exited_after_close", !p2.isAlive());
+        obs("p1_write_returned", r1.get());
+        obs("p2_write_returned", r2.get());
+        return p1Waiting && p2Waiting && !p1.isAlive() && !p2.isAlive();
+    }
+
+    /**
+     * Upstream leg of the paste wedge: writer exits without closing the outbound
+     * queue, the worker wedges inside paste holding the emulator monitor, the
+     * production-shaped reader then blocks in the 64 KiB inbound queue write, and
+     * FINISH starves behind paste.  The reader-timeout path (stop flag + stream
+     * close) does NOT close the input queue and the stop flag is only checked
+     * between iterations, so the reader cannot converge.  Only closing the
+     * queues recovers.  Contract: the session must converge after writer loss.
+     * Expected: violated.
+     */
+    private static boolean cThreeWayWedge() throws Exception {
+        Client client = new Client();
+        final BoundedOutput output = new BoundedOutput(4096);
+        final DyingWriter writer = new DyingWriter(output.queue);
+        TerminalEmulator emulator = new TerminalEmulator(output, COLS, ROWS, 8, 16, 200, client);
+        final ByteQueue input = new ByteQueue(64 * 1024);
+        CountingSink sink = new CountingSink();
+        final TerminalParserWorker worker = new TerminalParserWorker(emulator, input, sink, client, null, 64 * 1024, 32 * 1024);
+        writer.start();
+        worker.start();
+        final AtomicBoolean readerStop = new AtomicBoolean(false); // mirrors mProcessReaderStopRequested
+        final AtomicInteger readerWritten = new AtomicInteger();
+        final AtomicBoolean readerExited = new AtomicBoolean();
+        Thread reader = new Thread(new Runnable() {
+            public void run() {
+                byte[] chunk = new byte[4096];
+                try {
+                    while (true) {
+                        if (readerStop.get()) return;          // TerminalSession.java:332/335
+                        if (!input.write(chunk, 0, chunk.length)) return; // :336
+                        readerWritten.addAndGet(4096);
+                    }
+                } finally {
+                    readerExited.set(true);
+                }
+            }
+        }, "reader-fixture");
+        reader.setDaemon(true);
+        try {
+            worker.requestPaste(repeat('y', 16384));
+            if (!output.writeEntered.await(LATCH_MS, TimeUnit.MILLISECONDS)) {
+                obs("paste_write", "never entered");
+                return false;
+            }
+            boolean firstFull = waitFor(new BooleanSupplier() {
+                public boolean getAsBoolean() { return stored(output.queue) == 4096; }
+            }, LATCH_MS);
+            obs("outbound_first_full", firstFull);
+            writer.allowRead.countDown();
+            obs("writer_exited_without_close", writer.done.await(LATCH_MS, TimeUnit.MILLISECONDS));
+            boolean wedged = waitFor(new BooleanSupplier() {
+                public boolean getAsBoolean() { return stored(output.queue) == 4096; }
+            }, LATCH_MS);
+            obs("worker_wedged_in_paste", wedged);
+            reader.start();
+            boolean readerBlocked = waitFor(new BooleanSupplier() {
+                public boolean getAsBoolean() {
+                    return readerWritten.get() == 65536 && reader.getState() == Thread.State.WAITING;
+                }
+            }, LATCH_MS);
+            obs("reader_bytes_before_block", readerWritten.get());
+            obs("reader_blocked_in_input_queue_write", readerBlocked);
+            // Production reader-timeout path equivalent: stop flag + stream close.
+            // The input queue is NOT closed by that path (only cleanupResources closes it,
+            // and cleanupResources runs on the wedged worker behind FINISH).
+            readerStop.set(true);
+            Thread.sleep(200); // bounded observation window
+            obs("reader_exited_after_timeout_path", readerExited.get());
+            worker.requestFinish(0);
+            boolean finished = client.finished.await(1200, TimeUnit.MILLISECONDS);
+            obs("finished_within_1200ms", finished);
+            obs("finish_commands", worker.getMetricsSnapshot().finishCommands);
+            Thread parser = workerThread(worker);
+            obs("parser_state_final", parser.getState().name());
+            obs("reader_state_final", reader.getState().name());
+            boolean contract = finished && readerExited.get();
+            // Recovery: production cleanupResources closes both queues.
+            input.close();
+            output.queue.close();
+            boolean recovered = client.finished.await(LATCH_MS, TimeUnit.MILLISECONDS);
+            boolean readerRecovered = waitFor(new BooleanSupplier() {
+                public boolean getAsBoolean() { return readerExited.get(); }
+            }, 2000);
+            obs("recovered_after_queue_close", recovered);
+            obs("reader_recovered_after_queue_close", readerRecovered);
+            return contract;
+        } finally {
+            readerStop.set(true);
+            input.close();
+            output.queue.close();
+            teardown(worker, null, output);
+            writer.allowRead.countDown();
+            writer.join(1000);
+            reader.join(2000);
+        }
+    }
+
+    /**
+     * stop() before requestFinish(): the FINISH command is dropped at admission
+     * (enqueueControl returns once mStopRequested is set), so no cleanup, no
+     * banner, no completion callback.  Contract: FINISH after STOP must still
+     * complete.  Expected: violated (latent lifecycle gap).
+     */
+    private static boolean cStopDropsFinish() throws Exception {
+        Client client = new Client();
+        RecordingOutput output = new RecordingOutput();
+        TerminalEmulator emulator = new TerminalEmulator(output, COLS, ROWS, 8, 16, null, client);
+        ByteQueue input = new ByteQueue(64 * 1024);
+        CountingSink sink = new CountingSink();
+        final TerminalParserWorker worker = new TerminalParserWorker(emulator, input, sink, client, null, 64 * 1024, 32 * 1024);
+        worker.start();
+        try {
+            write(input, "ALIVE");
+            worker.requestAppend();
+            boolean alive = waitFor(new BooleanSupplier() {
+                public boolean getAsBoolean() { return worker.getMetricsSnapshot().publishedFrames >= 1; }
+            }, LATCH_MS);
+            obs("worker_running", alive);
+            worker.stop();
+            worker.requestFinish(0);
+            boolean stopped = worker.awaitStopped(3000);
+            boolean finished = client.finished.await(1000, TimeUnit.MILLISECONDS);
+            obs("stopped", stopped);
+            obs("stop_commands", worker.getMetricsSnapshot().stopCommands);
+            obs("finish_commands", worker.getMetricsSnapshot().finishCommands);
+            obs("finished_callback", finished);
+            obs("final_frame_has_banner", sink.lastFrame != null
+                && new String(sink.lastFrame.screen.getTranscriptText()).contains("Process completed"));
+            return alive && stopped && finished && worker.getMetricsSnapshot().finishCommands == 1;
+        } finally {
+            teardown(worker, null, output);
+        }
+    }
+
+    /** Control: FINISH then STOP is the clean direction — finish wins once. */
+    private static boolean cFinishThenStop() throws Exception {
+        Client client = new Client();
+        RecordingOutput output = new RecordingOutput();
+        TerminalEmulator emulator = new TerminalEmulator(output, COLS, ROWS, 8, 16, null, client);
+        ByteQueue input = new ByteQueue(64 * 1024);
+        CountingSink sink = new CountingSink();
+        final TerminalParserWorker worker = new TerminalParserWorker(emulator, input, sink, client, null, 64 * 1024, 32 * 1024);
+        worker.start();
+        try {
+            write(input, "BYE");
+            worker.requestAppend();
+            boolean alive = waitFor(new BooleanSupplier() {
+                public boolean getAsBoolean() { return worker.getMetricsSnapshot().publishedFrames >= 1; }
+            }, LATCH_MS);
+            worker.requestFinish(5);
+            boolean finished = client.finished.await(LATCH_MS, TimeUnit.MILLISECONDS);
+            worker.stop(); // after finish: enqueues a sentinel the dead loop never consumes
+            boolean stopped = worker.awaitStopped(3000);
+            obs("worker_running", alive);
+            obs("finished_callback", finished);
+            obs("stopped", stopped);
+            obs("finish_commands", worker.getMetricsSnapshot().finishCommands);
+            obs("stop_commands", worker.getMetricsSnapshot().stopCommands);
+            obs("finished_count", client.finishedCount.get());
+            obs("final_frame_has_banner", sink.lastFrame != null
+                && new String(sink.lastFrame.screen.getTranscriptText()).contains("Process completed"));
+            return alive && finished && stopped
+                && worker.getMetricsSnapshot().finishCommands == 1
+                && client.finishedCount.get() == 1;
+        } finally {
+            teardown(worker, null, output);
+        }
+    }
+
+    /**
+     * Activity bind/unbind client handoff: TerminalSession.updateTerminalSessionClient
+     * swaps the worker client via volatile setClient while the worker is wedged
+     * mid-paste.  Post-handoff text/finish events must reach only the new client.
+     * Contract: old client receives nothing after the swap; new client gets both.
+     */
+    private static boolean cClientHandoff() throws Exception {
+        final Client rawA = new Client();
+        final Client rawB = new Client();
+        ManualDispatcher dispA = new ManualDispatcher();
+        ManualDispatcher dispB = new ManualDispatcher();
+        TerminalSessionClient clientA = new TerminalSessionClientMainThreadWrapper(rawA, dispA);
+        TerminalSessionClient clientB = new TerminalSessionClientMainThreadWrapper(rawB, dispB);
+        final BoundedOutput output = new BoundedOutput(4096);
+        TerminalEmulator emulator = new TerminalEmulator(output, COLS, ROWS, 8, 16, 200, clientA);
+        ByteQueue input = new ByteQueue(64 * 1024);
+        CountingSink sink = new CountingSink();
+        final TerminalParserWorker worker = new TerminalParserWorker(emulator, input, sink, clientA, null, 64 * 1024, 32 * 1024);
+        worker.start();
+        try {
+            worker.requestPaste(repeat('q', 16384));
+            if (!output.writeEntered.await(LATCH_MS, TimeUnit.MILLISECONDS)) {
+                obs("paste_write", "never entered");
+                return false;
+            }
+            boolean wedged = waitFor(new BooleanSupplier() {
+                public boolean getAsBoolean() { return stored(output.queue) == 4096; }
+            }, LATCH_MS);
+            obs("worker_wedged_in_paste", wedged);
+            Thread parser = workerThread(worker);
+            obs("parser_state_at_handoff", parser.getState().name());
+            // Mirrors TerminalSession.updateTerminalSessionClient -> mParserWorker.setClient.
+            worker.setClient(clientB);
+            output.queue.close(); // release the wedge (cleanup path)
+            worker.requestFinish(0);
+            boolean stopped = worker.awaitStopped(LATCH_MS);
+            obs("worker_stopped", stopped);
+            int drainedA = dispA.drain();
+            int drainedB = dispB.drain();
+            obs("events_delivered_to_old_client", drainedA);
+            obs("old_client_finished", rawA.finishedCount.get());
+            obs("old_client_text", rawA.textChanged.get());
+            obs("events_delivered_to_new_client", drainedB);
+            obs("new_client_finished", rawB.finishedCount.get());
+            obs("new_client_text", rawB.textChanged.get());
+            return wedged && stopped
+                && rawA.finishedCount.get() == 0 && rawA.textChanged.get() == 0
+                && rawB.finishedCount.get() == 1 && rawB.textChanged.get() >= 1;
+        } finally {
+            output.queue.close();
+            teardown(worker, null, output);
+        }
+    }
+
+    /**
+     * Backpressure recovery: while the latest-only slot is occupied, an append
+     * marks mDirty without a snapshot; when the consumer reports the old frame
+     * consumed, the worker must republish a frame carrying the skipped content.
+     */
+    private static boolean cRepublishCarriesDirty() throws Exception {
+        Client client = new Client();
+        RecordingOutput output = new RecordingOutput();
+        TerminalEmulator emulator = new TerminalEmulator(output, COLS, ROWS, 8, 16, 200, client);
+        ByteQueue input = new ByteQueue(64 * 1024);
+        final LatestSink sink = new LatestSink(new RenderFrameMetrics());
+        final TerminalParserWorker worker = new TerminalParserWorker(emulator, input, sink, client, null, 64 * 1024, 32 * 1024);
+        worker.start();
+        try {
+            write(input, "FIRST");
+            worker.requestAppend();
+            boolean first = waitFor(new BooleanSupplier() {
+                public boolean getAsBoolean() { return worker.getMetricsSnapshot().publishedFrames == 1; }
+            }, LATCH_MS);
+            obs("first_frame_published", first);
+            write(input, "-SECOND");
+            worker.requestAppend();
+            boolean parsed = waitFor(new BooleanSupplier() {
+                public boolean getAsBoolean() { return worker.getMetricsSnapshot().inputBytes == 12; }
+            }, LATCH_MS);
+            Thread.sleep(200); // let any (incorrect) eager publish settle
+            long publishedWhileOccupied = worker.getMetricsSnapshot().publishedFrames;
+            obs("second_batch_parsed", parsed);
+            obs("published_while_slot_occupied", publishedWhileOccupied);
+            // Consumer draws frame 1, reports consumption -> dirty republish.
+            TerminalModelFrame consumed = sink.slot.getAndSet(null);
+            obs("consumed_frame_present", consumed != null);
+            worker.onFrameConsumed(consumed);
+            boolean republished = waitFor(new BooleanSupplier() {
+                public boolean getAsBoolean() { return sink.publishCalls.get() >= 2; }
+            }, LATCH_MS);
+            String text = sink.lastFrame == null ? "" : new String(sink.lastFrame.screen.getTranscriptText());
+            obs("republished", republished);
+            obs("republish_has_first", text.contains("FIRST"));
+            obs("republish_has_second", text.contains("SECOND"));
+            return first && parsed && publishedWhileOccupied == 1 && republished
+                && text.contains("FIRST") && text.contains("SECOND");
+        } finally {
+            teardown(worker, null, output);
+        }
+    }
+
+    // ------------------------------------------------------------- fixtures
+
     private static final class Client implements TerminalSessionClient {
         final AtomicInteger textChanged = new AtomicInteger();
         final AtomicInteger finishedCount = new AtomicInteger();
@@ -817,6 +1128,39 @@ public final class ArtRaceProbe {
     }
 
     // ------------------------------------------------------------- helpers
+
+    /** Manual dispatcher driving the real wrapper's package-private test hook. */
+    private static final class ManualDispatcher implements TerminalSessionClientMainThreadWrapper.Dispatcher {
+        final List<Runnable> pending = new ArrayList<Runnable>();
+        public boolean isCurrentThread() { return false; }
+        public boolean post(Runnable runnable) { pending.add(runnable); return true; }
+        int drain() {
+            List<Runnable> batch = new ArrayList<Runnable>(pending);
+            pending.clear();
+            for (Runnable r : batch) r.run();
+            return batch.size();
+        }
+    }
+
+    private static Thread queueProducer(final ByteQueue queue, final CountDownLatch entered,
+                                        final AtomicBoolean returned, String name) {
+        Thread t = new Thread(new Runnable() {
+            public void run() {
+                entered.countDown();
+                queue.write(new byte[]{0x51}, 0, 1);
+                returned.set(true);
+            }
+        }, name);
+        t.setDaemon(true);
+        return t;
+    }
+
+    private static boolean waitForState(final Thread thread, final Thread.State state,
+                                        long timeoutMs) throws InterruptedException {
+        return waitFor(new BooleanSupplier() {
+            public boolean getAsBoolean() { return thread.getState() == state; }
+        }, timeoutMs);
+    }
 
     private static void stopAtBarrier(TerminalParserWorker worker, CyclicBarrier barrier) {
         try { barrier.await(LATCH_MS, TimeUnit.MILLISECONDS); } catch (Exception ignored) { }
