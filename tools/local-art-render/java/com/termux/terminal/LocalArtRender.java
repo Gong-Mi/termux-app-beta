@@ -74,8 +74,10 @@ public final class LocalArtRender {
             else throw new IllegalArgumentException("unknown arg " + a);
         }
         if (!"full".equals(workload) && !"mixed".equals(workload)
-                && !"full-uniform".equals(workload) && !"full-rowstyle".equals(workload))
-            throw new IllegalArgumentException("workload must be full|mixed|full-uniform|full-rowstyle");
+                && !"full-uniform".equals(workload) && !"full-rowstyle".equals(workload)
+                && !"full-attrs".equals(workload))
+            throw new IllegalArgumentException(
+                "workload must be full|mixed|full-uniform|full-rowstyle|full-attrs");
         if (!"equiv".equals(mode) && !"measure".equals(mode) && !"paired".equals(mode)
                 && !"stages".equals(mode))
             throw new IllegalArgumentException("mode must be equiv|measure|paired|stages");
@@ -202,6 +204,7 @@ public final class LocalArtRender {
         // fontWidthMismatch split never fires. full-rowstyle keeps the random
         // glyph mix and relies on a truly monospace face for the same effect.
         boolean sameGlyph = "full-uniform".equals(workload);
+        boolean attrs = "full-attrs".equals(workload);
         int firstRow = partial ? 4 : 0;
         int lastRow = partial ? 20 : ROWS;
         StringBuilder sb = new StringBuilder(96 * 1024);
@@ -222,12 +225,36 @@ public final class LocalArtRender {
                 int br = 1 + (int) ((style >>> 40) & 0xFF) % 254;
                 int bg = 1 + (int) ((style >>> 32) & 0xFF) % 254;
                 int bb = 1 + (int) ((style >>> 24) & 0xFF) % 254;
+                // full-attrs: reset + a deterministic attribute mix per cell, so the
+                // renderer's text flags (bold/underline/italic/strike), its dim and
+                // inverse color paths, and the INVISIBLE skip all churn every cell.
+                if (attrs) appendAttrSgr(sb, h);
                 sb.append("\033[38;2;").append(fr).append(';').append(fg).append(';').append(fb).append('m');
                 sb.append("\033[48;2;").append(br).append(';').append(bg).append(';').append(bb).append('m');
                 sb.append(sameGlyph ? 'X' : CHARS.charAt((int) ((h >>> 48) % CHARS.length())));
             }
         }
         return sb.toString();
+    }
+
+    /**
+     * Per-cell SGR attribute churn for the full-attrs workload.
+     *
+     * <p>Bit 0..5 of the cell hash select bold/dim/italic/underline/inverse/
+     * strike-through; a 1-in-64 cell is INVISIBLE (conceal), which is the only
+     * case where the renderer skips the whole glyph block and therefore never
+     * applies the text Paint flags at all. Colors are still per-cell truecolor,
+     * so this workload keeps the same 1,920 runs/frame as full.</p>
+     */
+    static void appendAttrSgr(StringBuilder sb, long hash) {
+        sb.append("\033[0m");
+        if ((hash & 0x01L) != 0) sb.append("\033[1m");
+        if ((hash & 0x02L) != 0) sb.append("\033[2m");
+        if ((hash & 0x04L) != 0) sb.append("\033[3m");
+        if ((hash & 0x08L) != 0) sb.append("\033[4m");
+        if ((hash & 0x10L) != 0) sb.append("\033[7m");
+        if ((hash & 0x20L) != 0) sb.append("\033[9m");
+        if (((hash >>> 40) & 0x3FL) == 0x3FL) sb.append("\033[8m");
     }
 
     static long mix(long z) {

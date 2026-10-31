@@ -52,6 +52,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import candidate
 import instrument
 
 HERE = Path(__file__).resolve().parent
@@ -66,7 +67,15 @@ VIEW_FILES = [
 ]
 RENDERER_REL = "terminal-view/src/main/java/com/termux/view/TerminalRenderer.java"
 MAIN_CLASS = "com.termux.terminal.LocalArtRender"
+# Leg C (candidate) lives in the same dex as the baseline renderer but in a
+# distinct class, so the paint gate compares two different implementations.
+PAINT_MAIN = "com.termux.terminal.PaintLegs"
+PAINT_HARNESS_NAME = "PaintLegs.java"
 WORKLOADS = ("full", "mixed")
+# full-attrs = the same 1,920 per-cell truecolor runs as full, plus a
+# deterministic SGR attribute mix (bold/dim/italic/underline/inverse/strike and
+# a rare INVISIBLE cell) so the candidate's boolean guards actually toggle.
+PAINT_WORKLOADS = ("full", "mixed", "full-attrs")
 FONT_ROBOTO = "/system/fonts/Roboto-Regular.ttf"
 FONT_MONO = "/system/fonts/DroidSansMono.ttf"
 # Phase-decomposition runs. The same frame bytes, three renderer situations:
@@ -249,6 +258,46 @@ def build_instrumented(frozen, build, harness_sources, out):
     return info, dex, applied
 
 
+
+def build_paint_candidate(frozen, build, harness_sources, out):
+    """One dex holding the baseline renderer plus two isolated copies of it.
+
+    * ``TerminalRendererCand``       - the candidate change (paint state differential).
+    * ``TerminalRendererCandBroken`` - the same code with the bold guard sabotaged
+      (the candidate-specific negative control).
+
+    The copies are renamed *inside* package ``com.termux.view`` so they keep the
+    same package-private access and can live in the same dex as the baseline
+    class. One process therefore compares two genuinely different
+    implementations per frame; the worktree, the frozen tree and the production
+    source file are never touched.
+    """
+    root = build / "paint-frozen"
+    shutil.copytree(frozen, root)
+    base = root / RENDERER_REL
+    source = base.read_text()
+
+    cand_src, cand_steps = candidate.apply_paint_state(source, candidate.CAND_CLASS)
+    broken_src, _ = candidate.apply_paint_state(source, candidate.BROKEN_CLASS)
+    broken_src, broken_steps = candidate.break_bold_guard(broken_src)
+
+    classes = []
+    for name, body in ((candidate.CAND_CLASS, cand_src), (candidate.BROKEN_CLASS, broken_src)):
+        dest = base.parent / (name + ".java")
+        dest.write_text(body)
+        os.chmod(dest, 0o444)
+        copy = out / "logs" / (name + ".java")
+        copy.write_text(body)
+        classes.append({"class": "com.termux.view." + name, "path": str(dest),
+                        "evidence_copy": str(copy),
+                        "sha256": hashlib.sha256(body.encode("utf-8")).hexdigest()})
+    info = build_compile(root, build / "paint-classes", harness_sources,
+                         out / "logs" / "javac_paint.log")
+    dex = build_dex(build / "paint-classes", build / "paint-dex", out / "logs" / "d8_paint.log")
+    return {"dex": dex, "javac": info, "classes": classes,
+            "steps": {"candidate": cand_steps, "broken": broken_steps}}
+
+
 # ------------------------------------------------------------------ mutation
 
 def write_mutated_policy(frozen_policy, dest):
@@ -268,10 +317,10 @@ def write_mutated_policy(frozen_policy, dest):
 
 # ---------------------------------------------------------------------- runs
 
-def run_harness(label, dex, cpu_lib, args, out_dir, seq):
+def run_harness(label, dex, cpu_lib, args, out_dir, seq, main_class=MAIN_CLASS):
     log = out_dir / "logs" / ("%02d_%s.log" % (seq, label))
     argv = ["env", "-u", "LD_PRELOAD", "-u", "LD_LIBRARY_PATH",
-            "CLASSPATH=" + str(dex), APP_PROCESS, "/system/bin", MAIN_CLASS] + args
+            "CLASSPATH=" + str(dex), APP_PROCESS, "/system/bin", main_class] + args
     rc, stdout, stderr, secs = run(argv, cwd=REPO)
     log.write_text("$ %s\nrc=%d\nseconds=%.3f\n--- stdout ---\n%s\n--- stderr ---\n%s\n"
                    % (" ".join(argv), rc, secs, stdout, stderr))
@@ -344,6 +393,68 @@ def summarise_measure(blocks):
     return result
 
 
+
+PAINT_SETTERS = ("bold", "underline", "skew", "strike", "color")
+
+
+def summarise_paint_abba(blocks):
+    """Per-round A/C means from PAINT_BLOCK records (A,C,C,A order)."""
+    rounds = {}
+    for b in blocks:
+        rounds.setdefault(int(b["round"]), {"A": [], "C": []})[b["leg"]].append(b)
+    per_round = []
+    for rnd in sorted(rounds):
+        a = rounds[rnd]["A"]
+        c = rounds[rnd]["C"]
+        a_cpu = sum(int(x["render_cpu_nanos"]) for x in a) / len(a)
+        c_cpu = sum(int(x["render_cpu_nanos"]) for x in c) / len(c)
+        a_blk = sum(int(x["block_cpu_nanos"]) for x in a) / len(a)
+        c_blk = sum(int(x["block_cpu_nanos"]) for x in c) / len(c)
+        per_round.append({
+            "round": rnd,
+            "a_blocks": len(a), "c_blocks": len(c),
+            "a_render_cpu_nanos_mean": a_cpu,
+            "c_render_cpu_nanos_mean": c_cpu,
+            "render_cpu_ratio_c_over_a": (c_cpu / a_cpu) if a_cpu else None,
+            "a_block_cpu_nanos_mean": a_blk,
+            "c_block_cpu_nanos_mean": c_blk,
+            "block_cpu_ratio_c_over_a": (c_blk / a_blk) if a_blk else None,
+            "a_final_hash": a[0]["final_pixel_hash"],
+            "c_final_hash": c[0]["final_pixel_hash"],
+        })
+    return per_round
+
+
+def summarise_paint_setters(counter_rec, frames):
+    """Per-frame Paint setter accounting.
+
+    ``attempts`` counts the calls the *baseline* would have made (the candidate
+    helper sits on every path), ``issued`` counts the calls that reached the
+    Paint. The difference is what the differential guard removed, not a save
+    the baseline ever had.
+    """
+    per_frame = {}
+    for name in PAINT_SETTERS:
+        attempts = int(counter_rec.get(name + "_attempts", 0)) / float(frames)
+        issued = int(counter_rec.get(name + "_issued", 0)) / float(frames)
+        per_frame[name] = {
+            "attempts_per_frame": attempts,
+            "issued_per_frame": issued,
+            "saved_per_frame": attempts - issued,
+            "hit_ratio": ((attempts - issued) / attempts) if attempts else None,
+        }
+    bool_saved = sum(per_frame[n]["saved_per_frame"]
+                     for n in ("bold", "underline", "skew", "strike"))
+    return {
+        "per_setter": per_frame,
+        "bool_attempts_per_frame": sum(per_frame[n]["attempts_per_frame"]
+                                       for n in ("bold", "underline", "skew", "strike")),
+        "bool_saved_per_frame": bool_saved,
+        "color_saved_per_frame": per_frame["color"]["saved_per_frame"],
+        "total_saved_per_frame": bool_saved + per_frame["color"]["saved_per_frame"],
+    }
+
+
 STAGE_TOP = ("policy_nanos", "row_setup_nanos", "row_body_nanos")
 STAGE_SUB = ("draw_call_nanos", "paint_nanos", "paint_flags_nanos", "rect_bg_nanos",
              "rect_cursor_nanos", "glyph_nanos", "measure_nanos", "projection_nanos")
@@ -409,7 +520,8 @@ def stage_share_range(per_pass, name):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", default="all",
-                    choices=["all", "build", "equiv", "measure", "paired", "stages"])
+                    choices=["all", "build", "equiv", "measure", "paired", "stages",
+                             "paint", "paintcpu", "paintall"])
     ap.add_argument("--out", default=None)
     ap.add_argument("--build-dir", default=None)
     ap.add_argument("--rev", default=DEFAULT_REV)
@@ -438,37 +550,67 @@ def main():
         record["sources"] = manifest
 
         harness_sources = sorted((HERE / "java").rglob("*.java"))
-        classes = build / "classes"
-        main_build = build_compile(frozen, classes, harness_sources, out / "logs" / "javac_main.log")
-        dex = build_dex(classes, build / "dex", out / "logs" / "d8_main.log")
+        # PaintLegs references the candidate classes and therefore only compiles
+        # into the paint dex; every other dex keeps the pristine baseline tree.
+        base_harness = [p for p in harness_sources if p.name != PAINT_HARNESS_NAME]
+        paint_harness = [p for p in harness_sources if p.name == PAINT_HARNESS_NAME]
+
+        # Build only what this mode runs: the A/B lab, the phase instrumentation
+        # and the candidate copies are independent artifacts.
+        # ``build`` keeps its original meaning: build every artifact, run nothing.
+        need_lab = args.mode in ("all", "build", "equiv", "measure", "paired", "stages")
+        need_stages = args.mode in ("all", "build", "stages")
+        need_paint = args.mode in ("paint", "paintcpu", "paintall", "build")
+        need_policy_mutant = args.mode in ("all", "build", "equiv", "paint", "paintall")
+
         jni = build_jni(build / "lib", out / "logs" / "clang_jni.log")
-        record["build"] = {"javac": main_build, "dex": dex, "jni": jni,
-                           "java_home": str(find_java_home())}
+        record["build"] = {"jni": jni, "java_home": str(find_java_home())}
 
-        # Isolated negative-control build: same frozen tree, policy body mutated.
-        mutant_root = build / "mutant-frozen"
-        shutil.copytree(frozen, mutant_root)
-        policy_rel = "terminal-view/src/main/java/com/termux/view/TerminalRowSkipPolicy.java"
-        mutated = mutant_root / policy_rel
-        os.chmod(mutated, 0o644)
-        injected = write_mutated_policy(mutated, mutated)
-        record["mutation"] = {"file": policy_rel, "injected": injected}
-        mutant_classes = build / "mutant-classes"
-        mutant_build = build_compile(mutant_root, mutant_classes, harness_sources,
-                                     out / "logs" / "javac_mutant.log")
-        mutant_dex = build_dex(mutant_classes, build / "mutant-dex", out / "logs" / "d8_mutant.log")
-        record["build"]["mutant_javac"] = mutant_build
-        record["build"]["mutant_dex"] = mutant_dex
+        dex = None
+        if need_lab:
+            classes = build / "classes"
+            main_build = build_compile(frozen, classes, base_harness,
+                                       out / "logs" / "javac_main.log")
+            dex = build_dex(classes, build / "dex", out / "logs" / "d8_main.log")
+            record["build"]["javac"] = main_build
+            record["build"]["dex"] = dex
 
-        # Isolated phase-instrumented build (same frozen tree, timers injected).
-        inst_javac, inst_dex, inst_steps = build_instrumented(frozen, build, harness_sources, out)
-        record["build"]["instr_javac"] = inst_javac
-        record["build"]["instr_dex"] = inst_dex
-        record["instrumentation"] = {"file": RENDERER_REL, "steps": inst_steps,
-                                     "source_copy": str(out / "logs" / "instr_TerminalRenderer.java")}
+        mutant_dex = None
+        if need_policy_mutant:
+            # Isolated negative-control build: same frozen tree, policy mutated.
+            mutant_root = build / "mutant-frozen"
+            shutil.copytree(frozen, mutant_root)
+            policy_rel = "terminal-view/src/main/java/com/termux/view/TerminalRowSkipPolicy.java"
+            mutated = mutant_root / policy_rel
+            os.chmod(mutated, 0o644)
+            injected = write_mutated_policy(mutated, mutated)
+            record["mutation"] = {"file": policy_rel, "injected": injected}
+            mutant_classes = build / "mutant-classes"
+            mutant_build = build_compile(mutant_root, mutant_classes, base_harness,
+                                         out / "logs" / "javac_mutant.log")
+            mutant_dex = build_dex(mutant_classes, build / "mutant-dex",
+                                   out / "logs" / "d8_mutant.log")
+            record["build"]["mutant_javac"] = mutant_build
+            record["build"]["mutant_dex"] = mutant_dex
+
+        inst_dex = None
+        if need_stages:
+            # Isolated phase-instrumented build (same frozen tree, timers injected).
+            inst_javac, inst_dex, inst_steps = build_instrumented(frozen, build, base_harness, out)
+            record["build"]["instr_javac"] = inst_javac
+            record["build"]["instr_dex"] = inst_dex
+            record["instrumentation"] = {"file": RENDERER_REL, "steps": inst_steps,
+                                         "source_copy": str(out / "logs" / "instr_TerminalRenderer.java")}
+
+        paint = None
+        if need_paint:
+            paint = build_paint_candidate(frozen, build, base_harness + paint_harness, out)
+            record["build"]["paint_javac"] = paint["javac"]
+            record["build"]["paint_dex"] = paint["dex"]
+            record["paint_candidate"] = {"classes": paint["classes"], "steps": paint["steps"]}
 
         seq = 0
-        if args.mode in ("all", "equiv"):
+        if dex is not None and args.mode in ("all", "equiv"):
             for workload in WORKLOADS:
                 seq += 1
                 r = run_harness("equiv_" + workload, dex["dex"], jni["path"],
@@ -494,7 +636,7 @@ def main():
                 record.setdefault("negctl", {})[workload] = {
                     "rc": r["rc"], "record": r["record"], "log": r["log"]}
 
-        if args.mode in ("all", "measure"):
+        if dex is not None and args.mode in ("all", "measure"):
             for workload in ("full", "mixed"):
                 seq += 1
                 r = run_harness("measure_" + workload, dex["dex"], jni["path"],
@@ -509,7 +651,7 @@ def main():
                     "runtime": find_record(r, "RUNTIME"),
                     "workload_record": find_record(r, "WORKLOAD")}
 
-        if args.mode in ("all", "paired"):
+        if dex is not None and args.mode in ("all", "paired"):
             for workload in ("full", "mixed"):
                 seq += 1
                 r = run_harness("paired_" + workload, dex["dex"], jni["path"],
@@ -523,7 +665,7 @@ def main():
                     "passes": [x for x in parse_records(r["stdout"]) if x["_tag"] == "PAIRED_PASS"],
                     "log": r["log"], "runtime": find_record(r, "RUNTIME")}
 
-        if args.mode in ("all", "stages"):
+        if inst_dex is not None and args.mode in ("all", "stages"):
             for label, workload, font in STAGE_RUNS:
                 seq += 1
                 r = run_harness("stages_" + label.replace("@", "_"), inst_dex["dex"], jni["path"],
@@ -549,6 +691,83 @@ def main():
                     "geometry": find_record(r, "GEOMETRY"),
                     "font_advances": find_record(r, "FONT_ADVANCES"),
                     "workload_record": find_record(r, "WORKLOAD")}
+
+        # ------------------------------------------------ leg C: paint state diff
+        if paint is not None and args.mode in ("paint", "paintall"):
+            paint_dex = paint["dex"]["dex"]
+            for workload in PAINT_WORKLOADS:
+                seq += 1
+                r = run_harness("paint_equiv_" + workload, paint_dex, jni["path"],
+                                ["--mode", "equiv", "--workload", workload,
+                                 "--frames", str(args.frames), "--cpu-lib", jni["path"]],
+                                out, seq, main_class=PAINT_MAIN)
+                commands.append({k: r[k] for k in ("label", "argv", "rc", "seconds", "log")})
+                record.setdefault("paint_equiv", {})[workload] = {
+                    "rc": r["rc"], "record": find_record(r, "PAINT_EQUIV"),
+                    "classes": find_record(r, "PAINT_CLASSES"),
+                    "counters": find_record(r, "PAINT_COUNTS"),
+                    "geometry": find_record(r, "PAINT_GEOMETRY"),
+                    "workload_record": find_record(r, "WORKLOAD"),
+                    "runtime": find_record(r, "RUNTIME"), "log": r["log"]}
+
+            # Candidate-specific negative control: the bold guard is intact but
+            # the setter call is dropped whenever bold actually changes.
+            # full-attrs must be caught; full cannot see it (bold never toggles
+            # there), which is exactly why the attrs workload exists.
+            for workload in ("full-attrs", "full"):
+                seq += 1
+                r = run_harness("paint_negctl_guard_" + workload, paint_dex, jni["path"],
+                                ["--mode", "equiv", "--workload", workload,
+                                 "--frames", str(args.frames), "--cpu-lib", jni["path"],
+                                 "--mutation", "broken-bold-guard"],
+                                out, seq, main_class=PAINT_MAIN)
+                commands.append({k: r[k] for k in ("label", "argv", "rc", "seconds", "log")})
+                record.setdefault("paint_negctl_guard", {})[workload] = {
+                    "rc": r["rc"], "record": find_record(r, "PAINT_EQUIV"),
+                    "counters": find_record(r, "PAINT_COUNTS"), "log": r["log"]}
+
+            # The pre-existing control (unconditional middle-row skip) must still
+            # be caught in this batch, on the pristine A/B harness.
+            if mutant_dex is not None:
+                for workload in WORKLOADS:
+                    seq += 1
+                    r = run_harness("paint_negctl_policy_" + workload, mutant_dex["dex"],
+                                    jni["path"],
+                                    ["--mode", "equiv", "--workload", workload,
+                                     "--frames", str(args.frames), "--cpu-lib", jni["path"],
+                                     "--mutation", "always-skip-middle"],
+                                    out, seq)
+                    commands.append({k: r[k] for k in ("label", "argv", "rc", "seconds", "log")})
+                    record.setdefault("paint_negctl_policy", {})[workload] = {
+                        "rc": r["rc"], "record": find_record(r, "EQUIV"), "log": r["log"]}
+
+        if paint is not None and args.mode in ("paintcpu", "paintall"):
+            paint_dex = paint["dex"]["dex"]
+            for workload in PAINT_WORKLOADS:
+                seq += 1
+                r = run_harness("paint_abba_" + workload, paint_dex, jni["path"],
+                                ["--mode", "abba", "--workload", workload,
+                                 "--frames", str(args.frames), "--rounds", str(args.rounds),
+                                 "--cpu-lib", jni["path"]],
+                                out, seq, main_class=PAINT_MAIN)
+                commands.append({k: r[k] for k in ("label", "argv", "rc", "seconds", "log")})
+                record.setdefault("paint_abba", {})[workload] = {
+                    "rc": r["rc"],
+                    "blocks": [x for x in parse_records(r["stdout"]) if x["_tag"] == "PAINT_BLOCK"],
+                    "record": find_record(r, "PAINT_ABBA"),
+                    "log": r["log"], "runtime": find_record(r, "RUNTIME")}
+                seq += 1
+                r = run_harness("paint_paired_" + workload, paint_dex, jni["path"],
+                                ["--mode", "paired", "--workload", workload,
+                                 "--frames", str(args.frames), "--passes", str(args.passes),
+                                 "--cpu-lib", jni["path"]],
+                                out, seq, main_class=PAINT_MAIN)
+                commands.append({k: r[k] for k in ("label", "argv", "rc", "seconds", "log")})
+                record.setdefault("paint_paired", {})[workload] = {
+                    "rc": r["rc"], "record": find_record(r, "PAINT_PAIRED"),
+                    "passes": [x for x in parse_records(r["stdout"])
+                               if x["_tag"] == "PAINT_PAIRED_PASS"],
+                    "log": r["log"], "runtime": find_record(r, "RUNTIME")}
 
     except (UsageError, StageError) as exc:
         record["fatal"] = str(exc)
@@ -678,6 +897,100 @@ def main():
                       "stages %s proportional font produced only %d font-width splits"
                       % (label, splits_font_width))
 
+    # ------------------------------------------------- leg C (paint state diff)
+    paint_equiv = record.get("paint_equiv", {})
+    paint_setters = {}
+    for workload, entry in paint_equiv.items():
+        rec = entry.get("record") or {}
+        cls = entry.get("classes") or {}
+        counts = entry.get("counters") or {}
+        check(entry["rc"] == 0, "paint equiv %s rc=%d" % (workload, entry["rc"]))
+        # The whole point of the renamed copy: two different implementations.
+        check(cls.get("same_class") == "0",
+              "paint equiv %s: both legs resolved to the same class" % workload)
+        check(rec.get("result") == "OK", "paint equiv %s result=%s" % (workload, rec.get("result")))
+        check(rec.get("differing_frames") == "0",
+              "paint equiv %s differing_frames=%s" % (workload, rec.get("differing_frames")))
+        # The helper must sit on every setter path: total attempts have to equal
+        # what the baseline issues (5 per glyph run + 1 per drawn rect). An
+        # INVISIBLE run skips the glyph block, so full-attrs is an upper bound.
+        attempts = sum(int(counts.get(n + "_attempts", 0)) for n in PAINT_SETTERS)
+        expected = 5 * int(counts.get("draw_text_runs", 0)) + int(counts.get("draw_rects", 0))
+        if workload == "full-attrs":
+            check(0 < attempts <= expected,
+                  "paint equiv %s attempts=%d outside (0, %d]" % (workload, attempts, expected))
+        else:
+            check(attempts == expected,
+                  "paint equiv %s attempts=%d != expected %d" % (workload, attempts, expected))
+        if workload in ("full", "mixed"):
+            # No attribute churn in these workloads: after the first run every
+            # boolean setter must be served by the cache.
+            bool_issued = sum(int(counts.get(n + "_issued", 0))
+                              for n in ("bold", "underline", "skew", "strike"))
+            check(bool_issued <= 4,
+                  "paint equiv %s bool setters issued %d times, cache did not hold"
+                  % (workload, bool_issued))
+        paint_setters[workload] = summarise_paint_setters(counts, args.frames)
+
+    guard = record.get("paint_negctl_guard", {})
+    if guard:
+        entry = guard.get("full-attrs") or {}
+        rec = entry.get("record") or {}
+        check(entry.get("rc") == 0, "paint negctl guard full-attrs rc=%s: broken bold guard NOT detected"
+              % entry.get("rc"))
+        check(rec.get("result") == "MISMATCH",
+              "paint negctl guard full-attrs result=%s" % rec.get("result"))
+        check(int(rec.get("differing_frames", "0")) >= 1,
+              "paint negctl guard full-attrs differing_frames=%s" % rec.get("differing_frames"))
+        # Documented expectation: on the plain truecolor workload bold never
+        # toggles, so dropping the setter is a no-op there. Asserted, not ignored.
+        full_entry = guard.get("full") or {}
+        full_rec = full_entry.get("record") or {}
+        check(full_rec.get("result") == "NO_MISMATCH",
+              "paint negctl guard full: expected the documented no-op, got %s"
+              % full_rec.get("result"))
+
+    for workload, entry in record.get("paint_negctl_policy", {}).items():
+        rec = entry.get("record") or {}
+        check(entry["rc"] == 0, "paint negctl policy %s rc=%d (mutation not detected)"
+              % (workload, entry["rc"]))
+        check(rec.get("result") == "MISMATCH", "paint negctl policy %s result=%s"
+              % (workload, rec.get("result")))
+
+    paint_abba_summary = {}
+    for workload, entry in record.get("paint_abba", {}).items():
+        check(entry["rc"] == 0, "paint abba %s rc=%d" % (workload, entry["rc"]))
+        blocks = entry["blocks"]
+        rec = entry.get("record") or {}
+        check(len(blocks) == args.rounds * 4,
+              "paint abba %s expected %d blocks, got %d"
+              % (workload, args.rounds * 4, len(blocks)))
+        hashes = {b["final_pixel_hash"] for b in blocks}
+        check(len(hashes) == 1, "paint abba %s final hashes differ: %s" % (workload, hashes))
+        check(rec.get("distinct_hash_mismatches") == "0",
+              "paint abba %s distinct_hash_mismatches=%s"
+              % (workload, rec.get("distinct_hash_mismatches")))
+        for b in blocks:
+            check(int(b["frames"]) == args.frames, "paint abba %s block frames mismatch" % workload)
+            check(int(b["render_cpu_nanos"]) > 0, "paint abba %s block cpu not positive" % workload)
+            check(int(b["skipped_rows"]) == 0, "paint abba %s leg %s skipped rows"
+                  % (workload, b["leg"]))
+        paint_abba_summary[workload] = summarise_paint_abba(blocks)
+
+    for workload, entry in record.get("paint_paired", {}).items():
+        rec = entry.get("record") or {}
+        check(entry["rc"] == 0, "paint paired %s rc=%d" % (workload, entry["rc"]))
+        check(rec.get("pixel_match") == "1", "paint paired %s pixel mismatch" % workload)
+        check(int(rec.get("cpu_a_nanos", "0")) > 0, "paint paired %s cpu_a not positive" % workload)
+        check(int(rec.get("cpu_c_nanos", "0")) > 0, "paint paired %s cpu_c not positive" % workload)
+
+    record["paint_summary"] = {
+        "setters": paint_setters,
+        "abba_per_round": paint_abba_summary,
+        "paired": {w: e.get("record") for w, e in record.get("paint_paired", {}).items()},
+        "equiv": {w: e.get("record") for w, e in paint_equiv.items()},
+    }
+
     record["summary"] = summarise_measure(
         [b for e in measure.values() for b in e["blocks"]]) if measure else {}
     record["failures"] = failures
@@ -685,10 +998,20 @@ def main():
     (out / "summary.json").write_text(json.dumps(record, indent=2, sort_keys=True))
 
     # ------------------------------------------------------------- report
-    print("BUILD\tjavac_rc=%d\tsources=%d\tdex_sha256=%s\tdex_bytes=%d\tjni_sha256=%s"
-          % (record["build"]["javac"]["rc"], record["build"]["javac"]["sources"],
-             record["build"]["dex"]["sha256"], record["build"]["dex"]["bytes"],
-             record["build"]["jni"]["sha256"]))
+    build_rec = record["build"]
+    main_java = build_rec.get("javac")
+    main_dex = build_rec.get("dex")
+    print("BUILD\tjavac_rc=%s\tsources=%s\tdex_sha256=%s\tdex_bytes=%s\tjni_sha256=%s"
+          % (main_java["rc"] if main_java else "skipped",
+             main_java["sources"] if main_java else "-",
+             main_dex["sha256"] if main_dex else "skipped",
+             main_dex["bytes"] if main_dex else "-",
+             build_rec["jni"]["sha256"]))
+    paint_build = build_rec.get("paint_dex")
+    if paint_build:
+        print("BUILD_PAINT\tjavac_rc=%d\tsources=%d\tdex_sha256=%s\tdex_bytes=%d"
+              % (build_rec["paint_javac"]["rc"], build_rec["paint_javac"]["sources"],
+                 paint_build["sha256"], paint_build["bytes"]))
     for workload, entry in record.get("equiv", {}).items():
         rec = entry.get("record") or {}
         print("EQUIV\t%s\trc=%d\tresult=%s\tdiffering_frames=%s\tskipped_rows=%s\tfinal=%s"
@@ -736,6 +1059,41 @@ def main():
                   % (workload, name, nanos / 1e6,
                      (nanos / occ_pass) if occ_pass else float("nan"),
                      rng["median"], rng["min"], rng["max"], phase["count"]))
+    for workload, entry in record.get("paint_equiv", {}).items():
+        rec = entry.get("record") or {}
+        print("PAINT_EQUIV\t%s\trc=%d\tresult=%s\tdiffering_frames=%s\tfinal=%s"
+              % (workload, entry["rc"], rec.get("result"), rec.get("differing_frames"),
+                 rec.get("final_pixel_hash")))
+    for workload, entry in record.get("paint_negctl_guard", {}).items():
+        rec = entry.get("record") or {}
+        print("PAINT_NEGCTL_GUARD\t%s\trc=%d\tresult=%s\tdiffering_frames=%s\tfirst_frame=%s"
+              % (workload, entry["rc"], rec.get("result"), rec.get("differing_frames"),
+                 rec.get("first_frame")))
+    for workload, entry in record.get("paint_negctl_policy", {}).items():
+        rec = entry.get("record") or {}
+        print("PAINT_NEGCTL_POLICY\t%s\trc=%d\tresult=%s\tdiffering_frames=%s"
+              % (workload, entry["rc"], rec.get("result"), rec.get("differing_frames")))
+    for workload, rounds in record["paint_summary"]["abba_per_round"].items():
+        for rnd in rounds:
+            print("PAINT_ROUND\t%s\tround=%d\tratio_c_over_a=%.6f\tblock_ratio=%.6f"
+                  "\ta_ms=%.3f\tc_ms=%.3f"
+                  % (workload, rnd["round"], rnd["render_cpu_ratio_c_over_a"],
+                     rnd["block_cpu_ratio_c_over_a"],
+                     rnd["a_render_cpu_nanos_mean"] / 1e6,
+                     rnd["c_render_cpu_nanos_mean"] / 1e6))
+    for workload, entry in record.get("paint_paired", {}).items():
+        rec = entry.get("record") or {}
+        print("PAINT_PAIRED\t%s\trc=%d\tratio_c_over_a=%.6f\tpixel_match=%s"
+              % (workload, entry["rc"], float(rec.get("ratio_c_over_a", "nan")),
+                 rec.get("pixel_match")))
+    for workload, s in record["paint_summary"]["setters"].items():
+        print("PAINT_SETTERS\t%s\tbool_attempts_per_frame=%.1f\tbool_saved_per_frame=%.1f"
+              "\tcolor_saved_per_frame=%.1f\ttotal_saved_per_frame=%.1f"
+              "\tbool_hit_ratio=%.4f"
+              % (workload, s["bool_attempts_per_frame"], s["bool_saved_per_frame"],
+                 s["color_saved_per_frame"], s["total_saved_per_frame"],
+                 (s["bool_saved_per_frame"] / s["bool_attempts_per_frame"])
+                 if s["bool_attempts_per_frame"] else float("nan")))
     for failure in failures:
         print("FAIL\t" + failure)
     print("VERDICT\t%s\tout=%s" % (record["verdict"], out))

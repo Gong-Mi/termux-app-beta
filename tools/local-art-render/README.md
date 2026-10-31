@@ -18,6 +18,9 @@ python3 tools/local-art-render/run.py --mode equiv --frames 48
 python3 tools/local-art-render/run.py --mode measure --frames 48 --rounds 4
 python3 tools/local-art-render/run.py --mode paired --frames 48 --passes 3
 python3 tools/local-art-render/run.py --mode stages --passes 5   # render() 阶段分解
+python3 tools/local-art-render/run.py --mode paint              # 候选腿 C：等价门 + 两个负控
+python3 tools/local-art-render/run.py --mode paintcpu           # 候选腿 C：ABBA + 帧配对 CPU
+python3 tools/local-art-render/run.py --mode paintall           # 上面两者
 ```
 
 默认证据目录 `tools/local-art-render/evidence/run-<UTC>/`，构建目录
@@ -75,6 +78,25 @@ python3 tools/local-art-render/run.py --mode stages --passes 5   # render() 阶�
 - 噪声：阶段是墙钟 `nanoTime` 增量，共享机上被抢占的 pass 会整体偏大。`summary.json`
   按 pass 汇总并给出**中位 pass** 与每个阶段份额的 min/median/max；引用中位 pass。
 - 覆盖门：中位 pass 的 `(policy+row_setup+row_body) / 进程 CPU` 必须落在 `[0.90, 1.10]`。
+
+## 候选改动评测腿（`--mode paint` / `paintcpu` / `paintall`）
+
+把候选改动施加在**隔离副本**上评测，与基线做逐像素 + CPU 差分；首个被测改动是
+`drawTextRun` 里 5 个无条件 Paint setter 的差分化（见 RESULT.md §9）。
+
+- **双实现**：`run.py` 复制冻结树到 `build/paint-frozen/`，新增 `TerminalRendererCand`
+  （候选）与 `TerminalRendererCandBroken`（guard 改坏的负控）。类名改掉、**包名仍是
+  `com.termux.view`**，因此与基线 `TerminalRenderer` 同 dex、同进程、静态类型，无 ClassLoader
+  花招（双 `CLASSPATH` 条目在本机 `app_process64` 上会静默 SIGABRT）。
+- **门**：`--mode equiv` 每帧 A/C 各画一张保留型 Bitmap，`getPixels` + `Arrays.equals` 全图比较；
+  `--mutation broken-bold-guard` 走负控变体，必须报 MISMATCH（在 `full-attrs` 上 48/48 帧检出；
+  在 `full` 上按设计是空操作，`run.py` 把它断言成 `NO_MISMATCH`）。
+- **计数**：候选渲染器用 `labPaintReset()` / `labPaintReport()` 报告每个 setter 的
+  attempts/issued，差值 = 真实省掉的调用（`attempts` 由结构门校验等于
+  `5×draw_text_runs + draw_rects`）。
+- **负载 `full-attrs`**：与 `full` 相同的 1,920 格/帧真彩，外加每格 SGR 属性
+  （bold/dim/italic/underline/inverse/strike + 1/64 INVISIBLE）。只跑 `full`/`mixed` 时
+  布尔 setter 恒为 false，任何属性缓存改动的等价门都**没有判别力**。
 
 `full-rowstyle` / `full-uniform` 只用于 stages 模式：`full-rowstyle` 每行一个样式、随机字形；
 `full-uniform` 每行一个样式且字形固定 `X`（在比例字体上也不触发 `fontWidthMismatch` 断 run）。
