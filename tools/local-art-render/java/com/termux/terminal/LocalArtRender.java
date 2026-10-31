@@ -2,15 +2,19 @@ package com.termux.terminal;
 
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.graphics.Typeface;
 
 import com.termux.view.TerminalRenderFrame;
 import com.termux.view.TerminalRenderer;
 import com.termux.view.TerminalRenderStepMetrics;
 
+import java.lang.reflect.Method;
 import java.security.MessageDigest;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * Headless (bare ART via app_process64) Canvas/Bitmap differential lab for the
@@ -69,10 +73,12 @@ public final class LocalArtRender {
             else if ("--font".equals(a)) fontPath = args[++i];
             else throw new IllegalArgumentException("unknown arg " + a);
         }
-        if (!"full".equals(workload) && !"mixed".equals(workload))
-            throw new IllegalArgumentException("workload must be full|mixed");
-        if (!"equiv".equals(mode) && !"measure".equals(mode) && !"paired".equals(mode))
-            throw new IllegalArgumentException("mode must be equiv|measure|paired");
+        if (!"full".equals(workload) && !"mixed".equals(workload)
+                && !"full-uniform".equals(workload) && !"full-rowstyle".equals(workload))
+            throw new IllegalArgumentException("workload must be full|mixed|full-uniform|full-rowstyle");
+        if (!"equiv".equals(mode) && !"measure".equals(mode) && !"paired".equals(mode)
+                && !"stages".equals(mode))
+            throw new IllegalArgumentException("mode must be equiv|measure|paired|stages");
         WORKLOAD = workload;
 
         ProcCpu.loadNative(cpuLib);
@@ -101,6 +107,29 @@ public final class LocalArtRender {
             + "\tbitmap=" + width + "x" + height
             + "\tfont=" + fontPath);
 
+        // Glyph-advance uniformity of the pinned font: TerminalRenderer derives
+        // mFontWidth from 'X' and rescales any run whose measured advance differs
+        // by >1%. A proportional font therefore sends nearly every cell through
+        // the canvas.scale() path; this line makes that visible in the evidence.
+        Paint probePaint = new Paint();
+        probePaint.setTypeface(typeface);
+        probePaint.setAntiAlias(true);
+        probePaint.setTextSize(TEXT_SIZE);
+        int matchingChars = 0;
+        StringBuilder matching = new StringBuilder();
+        for (int i = 0; i < CHARS.length(); i++) {
+            float advance = probePaint.measureText(CHARS.substring(i, i + 1));
+            if (Math.abs(advance / renderer.getFontWidth() - 1f) <= 0.01f) {
+                matchingChars++;
+                if (matching.length() < 24) matching.append(CHARS.charAt(i));
+            }
+        }
+        System.out.println("FONT_ADVANCES\tfont=" + fontPath
+            + "\tworkload_chars=" + CHARS.length()
+            + "\tchars_matching_cell_width=" + matchingChars
+            + "\tmatching=\"" + matching + "\""
+            + "\tmonospace=" + (matchingChars == CHARS.length() ? "1" : "0"));
+
         TerminalEmulator emulator = new TerminalEmulator(new NullOutput(), COLUMNS, ROWS,
             (int) renderer.getFontWidth(), renderer.getFontLineSpacing(), 2000, new NullClient());
         FrameSet set = buildFrames(emulator, workload, frames);
@@ -114,6 +143,8 @@ public final class LocalArtRender {
             runEquiv(set, rendererA, rendererB, width, height, mutation);
         } else if ("measure".equals(mode)) {
             runMeasure(set, rendererA, rendererB, width, height, rounds);
+        } else if ("stages".equals(mode)) {
+            runStages(set, rendererA, new TerminalRenderer(TEXT_SIZE, typeface), width, height, passes);
         } else {
             runPaired(set, rendererA, rendererB, width, height, passes);
         }
@@ -165,6 +196,12 @@ public final class LocalArtRender {
      */
     static String generateFrame(int frameIndex, String workload) {
         boolean partial = "mixed".equals(workload) && frameIndex > 0;
+        boolean uniformStyle = "full-uniform".equals(workload) || "full-rowstyle".equals(workload);
+        // full-uniform also pins the glyph to 'X': mFontWidth is measureText("X"),
+        // so its advance always matches one cell and the renderer's
+        // fontWidthMismatch split never fires. full-rowstyle keeps the random
+        // glyph mix and relies on a truly monospace face for the same effect.
+        boolean sameGlyph = "full-uniform".equals(workload);
         int firstRow = partial ? 4 : 0;
         int lastRow = partial ? 20 : ROWS;
         StringBuilder sb = new StringBuilder(96 * 1024);
@@ -173,15 +210,21 @@ public final class LocalArtRender {
             for (int col = 0; col < COLUMNS; col++) {
                 long h = mix(SEED ^ (frameIndex * 0x9E3779B97F4A7C15L)
                     ^ ((long) (row * COLUMNS + col) * 0xD6E8FEB86659FD93L));
-                int fr = (int) ((h >>> 16) & 0xFF);
-                int fg = (int) ((h >>> 8) & 0xFF);
-                int fb = (int) (h & 0xFF);
-                int br = 1 + (int) ((h >>> 40) & 0xFF) % 254;
-                int bg = 1 + (int) ((h >>> 32) & 0xFF) % 254;
-                int bb = 1 + (int) ((h >>> 24) & 0xFF) % 254;
+                // full-uniform: one style per row so the renderer emits one run for
+                // the whole row (80 glyphs per drawTextRun) instead of one run per
+                // cell. Group-count control for the per-call vs per-glyph question.
+                long style = uniformStyle
+                    ? mix(SEED ^ (frameIndex * 0x94D049BB133111EBL) ^ ((long) row * 0xBF58476D1CE4E5B9L))
+                    : h;
+                int fr = (int) ((style >>> 16) & 0xFF);
+                int fg = (int) ((style >>> 8) & 0xFF);
+                int fb = (int) (style & 0xFF);
+                int br = 1 + (int) ((style >>> 40) & 0xFF) % 254;
+                int bg = 1 + (int) ((style >>> 32) & 0xFF) % 254;
+                int bb = 1 + (int) ((style >>> 24) & 0xFF) % 254;
                 sb.append("\033[38;2;").append(fr).append(';').append(fg).append(';').append(fb).append('m');
                 sb.append("\033[48;2;").append(br).append(';').append(bg).append(';').append(bb).append('m');
-                sb.append(CHARS.charAt((int) ((h >>> 48) % CHARS.length())));
+                sb.append(sameGlyph ? 'X' : CHARS.charAt((int) ((h >>> 48) % CHARS.length())));
             }
         }
         return sb.toString();
@@ -435,6 +478,223 @@ public final class LocalArtRender {
         if (previous == null) renderer.render(frame, canvas);
         else renderer.render(frame, canvas, true, previous);
         return ProcCpu.processCpuNanos() - t0;
+    }
+
+    // ------------------------------------------------------------------- stages
+
+    /**
+     * Phase decomposition of a single {@code render()} call, measured on an
+     * isolated instrumented copy of TerminalRenderer (the production source and
+     * the frozen baseline copy are untouched). The instrumented class exposes
+     * {@code labReset()} / {@code labReport()} (reflection, so these harness
+     * sources still compile against the unmodified baseline tree). Both the
+     * baseline and the instrumented renderer draw every frame onto their own
+     * retained bitmap and the full pixel readback is compared per frame:
+     * instrumentation must not change output. Process CPU wraps each render
+     * (whole-call cost), while System.nanoTime deltas inside the instrumented
+     * copy attribute that cost to phases. Clock-pair overhead is calibrated in
+     * the same loop so sub-microsecond phases can be read honestly.
+     */
+    static void runStages(FrameSet set, TerminalRenderer rendererRef, TerminalRenderer rendererInst,
+                          int width, int height, int passes) throws Exception {
+        Method labReset;
+        Method labReport;
+        try {
+            labReset = rendererInst.getClass().getMethod("labReset");
+            labReport = rendererInst.getClass().getMethod("labReport");
+        } catch (NoSuchMethodException e) {
+            System.out.println("STAGES_ERROR\treason=instrumented-renderer-missing-lab-hooks\tclass="
+                + rendererInst.getClass().getName());
+            System.out.flush();
+            System.exit(4);
+            return;
+        }
+
+        Bitmap bitmapRef = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        Bitmap bitmapInst = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        Canvas canvasRef = new Canvas(bitmapRef);
+        Canvas canvasInst = new Canvas(bitmapInst);
+        int[] pixelsRef = new int[width * height];
+        int[] pixelsInst = new int[width * height];
+
+        // Warm both legs (JIT, font cache, CPU ramp); nothing is recorded.
+        for (int w = 0; w < 4; w++) {
+            bitmapRef.eraseColor(0xFF000000);
+            bitmapInst.eraseColor(0xFF000000);
+            for (TerminalRenderFrame frame : set.frames) {
+                rendererRef.render(frame, canvasRef);
+                rendererInst.render(frame, canvasInst);
+            }
+            rendererRef.getAndResetRenderStepDelta();
+            rendererInst.getAndResetRenderStepDelta();
+        }
+
+        // Cost of one System.nanoTime() pair in this exact process/JIT state.
+        final int clockIterations = 50000;
+        long clockStart = System.nanoTime();
+        for (int i = 0; i < clockIterations; i++) {
+            long a = System.nanoTime();
+            long b = System.nanoTime();
+            CLOCK_SINK += b - a;
+        }
+        double clockPairNanos = (System.nanoTime() - clockStart) / (double) clockIterations;
+
+        Map<String, Long> totals = new LinkedHashMap<String, Long>();
+        long cpuRef = 0;
+        long cpuInst = 0;
+        int pixelMismatchFrames = 0;
+
+        for (int pass = 1; pass <= passes; pass++) {
+            bitmapRef.eraseColor(0xFF000000);
+            bitmapInst.eraseColor(0xFF000000);
+            for (int i = 0; i < set.frames.length; i++) {
+                TerminalRenderFrame frame = set.frames[i];
+                long refNanos;
+                long instNanos;
+                String report;
+                if ((i & 1) == 0) {
+                    refNanos = timeRenderFull(rendererRef, frame, canvasRef);
+                    labReset.invoke(rendererInst);
+                    instNanos = timeRenderFull(rendererInst, frame, canvasInst);
+                    report = (String) labReport.invoke(rendererInst);
+                } else {
+                    labReset.invoke(rendererInst);
+                    instNanos = timeRenderFull(rendererInst, frame, canvasInst);
+                    report = (String) labReport.invoke(rendererInst);
+                    refNanos = timeRenderFull(rendererRef, frame, canvasRef);
+                }
+                cpuRef += refNanos;
+                cpuInst += instNanos;
+                accumulateReport(totals, report);
+
+                bitmapRef.getPixels(pixelsRef, 0, width, 0, 0, width, height);
+                bitmapInst.getPixels(pixelsInst, 0, width, 0, 0, width, height);
+                boolean equal = Arrays.equals(pixelsRef, pixelsInst);
+                if (!equal) pixelMismatchFrames++;
+                System.out.println("STAGE_FRAME\tworkload=" + WORKLOAD + "\tpass=" + pass
+                    + "\tframe=" + i + "\tcpu_ref_nanos=" + refNanos
+                    + "\tcpu_inst_nanos=" + instNanos + "\tpixels_equal=" + (equal ? "1" : "0")
+                    + "\t" + report);
+            }
+        }
+
+        long drawCall = get(totals, "draw_call_nanos");
+        long paint = get(totals, "paint_nanos");
+        long paintFlags = get(totals, "paint_flags_nanos");
+        long rectBg = get(totals, "rect_bg_nanos");
+        long rectCursor = get(totals, "rect_cursor_nanos");
+        long glyph = get(totals, "glyph_nanos");
+        long rowBody = get(totals, "row_body_nanos");
+        long policy = get(totals, "policy_nanos");
+        long rowSetup = get(totals, "row_setup_nanos");
+        long scan = rowBody - drawCall;
+        long drawOther = drawCall - (paint + paintFlags + rectBg + rectCursor + glyph);
+        long rowsVisited = get(totals, "rows_visited");
+        long rowsSkipped = get(totals, "rows_skipped");
+        long drawCalls = get(totals, "draw_calls");
+        // Every System.nanoTime() pair costs ~100 ns in this process. The
+        // instrumented copy takes 2 pairs per visited row (policy, row setup),
+        // 1 per skipped row, 1 per cell (advance lookup) and 5 per draw call
+        // (call site + paint flags + bg rect + cursor rect + glyph). Those pairs
+        // sit inside the intervals they measure, so the raw buckets are inflated
+        // by that amount; the estimate is printed and subtracted for a
+        // corrected view.
+        long cells = get(totals, "cells");
+        long pairsEstimated = 2 * rowsVisited + rowsSkipped + cells + 5 * drawCalls;
+        long overheadEst = (long) (clockPairNanos * pairsEstimated);
+        long phaseSum = policy + rowSetup + rowBody;
+
+        System.out.println("STAGES\tworkload=" + WORKLOAD + "\tpasses=" + passes
+            + "\tframes=" + set.frames.length + "\tcpu_ref_nanos=" + cpuRef
+            + "\tcpu_inst_nanos=" + cpuInst
+            + "\tprobe_ratio=" + String.format(Locale.ROOT, "%.6f", cpuRef > 0 ? (double) cpuInst / cpuRef : Double.NaN)
+            + "\tphase_sum_nanos=" + phaseSum
+            + "\tphase_sum_corrected_nanos=" + (phaseSum - overheadEst)
+            + "\tclock_overhead_est_nanos=" + overheadEst
+            + "\tclock_pairs=" + pairsEstimated
+            + "\tresidual_nanos=" + (cpuInst - phaseSum)
+            + "\tclock_pair_nanos=" + String.format(Locale.ROOT, "%.3f", clockPairNanos)
+            + "\tpixel_mismatch_frames=" + pixelMismatchFrames
+            + "\tframes_total=" + (passes * set.frames.length));
+
+        phaseLine("policy", policy, rowsVisited + rowsSkipped, cpuInst, rowsSkipped + " skipped rows");
+        phaseLine("row_setup", rowSetup, rowsVisited, cpuInst, rowsVisited + " rows");
+        phaseLine("scan_runs", scan, cells, cpuInst, cells + " cells");
+        phaseLine("draw_call", drawCall, drawCalls, cpuInst, drawCalls + " calls");
+        phaseLine("draw_paint_setup", paint, drawCalls, cpuInst, "palette+effects+scale");
+        phaseLine("draw_paint_flags", paintFlags, drawCalls, cpuInst,
+            "setFakeBold/Underline/Skew/Strike/Color");
+        phaseLine("draw_rect_bg", rectBg, get(totals, "rect_bg_calls"), cpuInst,
+            get(totals, "rect_bg_calls") + " drawRect");
+        phaseLine("draw_rect_cursor", rectCursor, get(totals, "rect_cursor_calls"), cpuInst,
+            get(totals, "rect_cursor_calls") + " drawRect");
+        phaseLine("draw_glyph", glyph, drawCalls, cpuInst, get(totals, "glyph_chars") + " chars");
+        phaseLine("draw_other", drawOther, drawCalls, cpuInst, "restore/misc inside drawTextRun");
+        phaseLine("projection_runs", get(totals, "projection_nanos"),
+            get(totals, "runs_cursor") + get(totals, "runs_selection"), cpuInst,
+            get(totals, "runs_cursor") + " cursor runs + " + get(totals, "runs_selection") + " selection runs");
+
+        System.out.println("STAGES_COUNTS\tworkload=" + WORKLOAD
+            + "\trows_visited=" + get(totals, "rows_visited")
+            + "\trows_skipped=" + get(totals, "rows_skipped")
+            + "\tcells=" + get(totals, "cells")
+            + "\tdraw_calls=" + get(totals, "draw_calls")
+            + "\trect_bg_calls=" + get(totals, "rect_bg_calls")
+            + "\trect_cursor_calls=" + get(totals, "rect_cursor_calls")
+            + "\tglyph_chars=" + get(totals, "glyph_chars")
+            + "\tglyph_columns=" + get(totals, "glyph_columns")
+            + "\tmeasure_lookups=" + get(totals, "measure_lookups")
+            + "\tmeasure_ascii=" + get(totals, "measure_ascii")
+            + "\tmeasure_bmp_hits=" + get(totals, "measure_bmp_hits")
+            + "\tmeasure_bmp_misses=" + get(totals, "measure_bmp_misses")
+            + "\tmeasure_supp=" + get(totals, "measure_supp")
+            + "\tsplits_style=" + get(totals, "splits_style")
+            + "\tsplits_cursor=" + get(totals, "splits_cursor")
+            + "\tsplits_selection=" + get(totals, "splits_selection")
+            + "\tsplits_font_width=" + get(totals, "splits_font_width")
+            + "\tselection_cells=" + get(totals, "selection_cells"));
+        System.out.flush();
+        System.exit(pixelMismatchFrames == 0 ? 0 : 3);
+    }
+
+    static volatile long CLOCK_SINK;
+
+    static long timeRenderFull(TerminalRenderer renderer, TerminalRenderFrame frame, Canvas canvas) {
+        long t0 = ProcCpu.processCpuNanos();
+        renderer.render(frame, canvas);
+        return ProcCpu.processCpuNanos() - t0;
+    }
+
+    static void phaseLine(String name, long nanos, long occurrences, long total, String count) {
+        System.out.println("STAGES_PHASE\tname=" + name
+            + "\tnanos=" + nanos
+            + "\toccurrences=" + occurrences
+            + "\tns_each=" + String.format(Locale.ROOT, "%.1f",
+                occurrences > 0 ? (double) nanos / occurrences : Double.NaN)
+            + "\tshare=" + String.format(Locale.ROOT, "%.6f", total > 0 ? (double) nanos / total : Double.NaN)
+            + "\tcount=" + count);
+    }
+
+    static long get(Map<String, Long> map, String key) {
+        Long value = map.get(key);
+        return value == null ? 0L : value;
+    }
+
+    static void accumulateReport(Map<String, Long> totals, String report) {
+        if (report == null) return;
+        for (String token : report.split("\t")) {
+            int eq = token.indexOf('=');
+            if (eq <= 0) continue;
+            String key = token.substring(0, eq);
+            long value;
+            try {
+                value = Long.parseLong(token.substring(eq + 1));
+            } catch (NumberFormatException e) {
+                continue;
+            }
+            Long old = totals.get(key);
+            totals.put(key, old == null ? value : old + value);
+        }
     }
 
     static void warm(TerminalRenderer renderer, TerminalRenderFrame[] frames, Canvas canvas, Bitmap bitmap) {

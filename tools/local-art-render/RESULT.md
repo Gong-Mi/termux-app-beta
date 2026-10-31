@@ -166,3 +166,192 @@ stdout/stderr：`evidence/final-run3/logs/`。
 - 手机是共享设备：绝对 CPU 时间跨运行漂移可达 ~10%，ABBA 单块偶发 ~20% 干扰；结论只用同轮
   比值与帧配对比值，不外推线上帧率。
 - 负控只证明「漏跳一行会被逐像素门抓到」，不等价于证明所有 skip 判据分支都被覆盖。
+
+---
+
+## 8. （追加轮）render() 阶段分解：`full` 负载的瓶颈在「每格一次 canvas.drawTextRun」
+
+本节按用户中途调整的优先级执行：**特殊内容负载（CJK/组合符/emoji/混宽/末列/光标/选择区/帧间宽度变化）延后**，
+本轮只做阶段分解，回答「瓶颈在哪个阶段」。§0–§7 的既有内容与结论未改动。
+
+### 8.1 先答：现有 `TerminalRenderStepMetrics` 够不够
+
+不够，但能当交叉校验。它已有 3 个计时桶 + 6 个计数：
+
+| 已有字段 | 覆盖面 | 缺什么 |
+|---|---|---|
+| `paint_setup_nanos` | `drawTextRun` 内 palette/effect 解码、反相、save/scale | 不含 `setFakeBold/Underline/Skew/Strike/Color`（它在 t2 之后）|
+| `draw_rect_nanos` | 背景 `drawRect` **和**光标 `drawRect` 合并 | 无法分离背景与光标 |
+| `draw_text_nanos` | t2 之后的 flags + `canvas.drawTextRun` + restore | 无法分离字形调用与 Paint 设值 |
+| `visited_cells` / `glyph_measure_calls` / `draw_*_calls` / `skipped_rows` | 计数准确 | 无 advance 缓存命中分类、无投影归属 |
+
+用上一轮 `final-run3` 的 full 块验证：`paint 7.4 + rect 78.6 + text 930.5 = 1016.6 ms` 对
+`render_cpu 1016.2 ms`，即三桶已经吃掉 100%，**但行扫描/run 构建/查表全被塞进这 100% 的噪声里**，
+无法判断它到底占多少。所以本轮：三桶用于交叉校验，细项用隔离插桩副本直接测。
+
+### 8.2 基线是否已有 measure 缓存（查证）
+
+有，且在渲染热路径上彻底生效：
+
+| 项 | 结论 |
+|---|---|
+| `asciiMeasures[127]` | 构造期一次性 `measureText` 填满，ASCII 走数组 |
+| `bmpMeasures[0x10000]` | 懒加载 BMP advance 缓存，`0f` 表示未填 |
+| `measureCodePoint()` | 仅非 ASCII 才调用；补充平面（代理对）每帧重测（不进表） |
+| 提交 8c363af9 | `perf(terminal-view): cache BMP code-point advances in renderer`（2026-08-21）**不是**基线 `0b5e928` 的祖先（在 `origin/refactor/parser-worker-mailbox` 上），但同一改动经 `b71ca564`（parser worker 合并）进入基线；基线的该代码块与 8c363af9 版本逐字一致（`diff` 只见后续可观测性新增） |
+| 实测（本轮 full，460,800 cell） | `measure_ascii=460,800`、`measure_bmp_hits=0`、`measure_bmp_misses=0`、`measure_supp=0` → **渲染期 `Paint.measureText` 调用 0 次** |
+
+即：ASCII 负载下 measure 完全不是瓶颈；非 ASCII BMP 首帧后是缓存命中；只有代理对每帧重测（本轮未覆盖）。
+
+### 8.3 方法：隔离插桩副本 + 行为不变门
+
+- 新增 `tools/local-art-render/instrument.py`：15 个锚点向 `TerminalRenderer` 副本注入 `System.nanoTime`
+  计时与计数，任一锚点不唯一即硬失败（不允许「插了一半」）。只写 build 目录里的副本，
+  生产源码与冻结基线不动；插桩后的完整源码落在 `logs/instr_TerminalRenderer.java`（SHA-256
+  `a478fe2d…`，DEX `e052c70c…`，150,156 B）。
+- **行为不变门**：同一进程、同一批预构造帧，基线 `TerminalRenderer` 与插桩版各画一张同尺寸保留
+  Bitmap，逐帧 `Arrays.equals` 全图比较 → 两轮各 240/240 帧 `pixel_mismatch_frames=0`。
+  插桩只加计时，不改一个绘制语句；这条门证明它。
+- 计时：整次 `render` 用 `CLOCK_PROCESS_CPUTIME_ID` 包裹（`cpu_ref` = 基线渲染器，`cpu_inst` = 插桩版），
+  阶段用 `nanoTime`。相位桶互斥且相加等于整次调用：`policy + row_setup + row_body`，
+  `row_body` 再拆 `scan(=row_body−draw_call) + draw_call`。
+- 噪声处理：手机是共享设备（本轮 load average 19–20），单个 pass 被抢占时整段墙钟会记到当时正在跑的
+  阶段上。所以按 pass 汇总后取**进程 CPU 中位的那个 pass**，并报 min/max 份额；覆盖率
+  `相位总和 / 进程 CPU` = 1.010–1.037（原始桶含标定 ~100–130 ns/对的计时开销，正好就是这 1–4%）。
+- 负控照旧：隔离 mutant 副本（`maySkipRow` 无条件跳中间行）在 full/mixed 各 47/48 帧 MISMATCH，
+  first_frame=1；证明逐像素门仍有判别力。
+
+### 8.4 三腿阶段分解（`--mode stages`，48 帧/pass × 5 pass，中位 pass）
+
+三腿跑的是**同一批帧字节**，只换渲染侧前提：
+
+- `full@roboto`：实验室既定基线字体（比例字体，见 §8.7）
+- `full@mono`：真等宽终端字体 `DroidSansMono`（同一批帧、同样每格换样式，但不触发缩放）
+- `full-rowstyle@mono`：同样 1920 格/帧、同样 1920 个字形，但每行一个样式 → **25 次绘制/帧**而非 1920 次
+  （run 数控制：只改调用次数，不改字形数量）
+
+`stages-final-2`（较安静的一轮）每帧 CPU 与份额：
+
+| 阶段 | full@roboto | full@mono | full-rowstyle@mono | 每次开销 |
+|---|---|---|---|---|
+| 每帧进程 CPU | **20.11 ms** | **18.46 ms** | **2.81 ms** | 1920 / 1920 / 1920 格 |
+| policy（跳过判定+记账） | 0.03% | 0.04% | 0.03% | 244 / 290 / 38 ns/行 |
+| row_setup（光标/选择列+取行取文本） | 0.03% | 0.03% | 0.12% | 259 / 228 / 145 ns/行 |
+| **scan_runs（行扫描/wcwidth/样式/run 构建/advance 查表）** | **1.19%** | **1.28%** | **6.01%** | 125 / 123 / 88 ns/cell |
+| **draw_call（所有 drawTextRun 方法总时长）** | **100.0%** | **101.2%** | **94.8%** | 10.47 / 9.73 / 106.8 µs/次 |
+| ├ paint_setup（palette/effect/scale） | 0.69% | 0.39% | 0.03% | 73 / 38 / 36 ns |
+| ├ paint_flags（5 个 Paint setter） | 0.47% | 0.54% | 0.13% | 49 / 52 / 143 ns |
+| ├ **draw_rect_bg（背景矩形）** | **7.29%** | **7.57%** | **3.42%** | 764 / 728 / 3,849 ns |
+| ├ draw_rect_cursor（光标块） | 0.000% | 0.000% | 0.03% | 1 次/帧 |
+| ├ **draw_glyph（canvas.drawTextRun 本身）** | **88.65%** | **89.89%** | **90.98%** | **9.29 / 8.64 / 102.4 µs/次** |
+| └ draw_other（restore/簿记/调用开销） | 2.89% | 2.76% | 0.25% | 303 / 265 / 281 ns |
+| projection_runs（光标/选择区覆盖的 run，子集不重复计） | 0.05% | 0.04% | 0.80% | 1 次/帧 |
+
+（`draw_call` 份额 >100% 是因为原始桶含计时开销；覆盖率见 §8.3。子项是 `draw_call` 的分解，不另加总。）
+
+复现轮 `stages-final-1`（同一 DEX，设备更忙）：
+
+| 阶段 | full@roboto | full@mono | full-rowstyle@mono |
+|---|---|---|---|
+| 每帧进程 CPU | 28.63 ms | 24.51 ms | 3.31 ms |
+| scan_runs | 1.15% | 1.33% | 6.05% |
+| draw_glyph | 89.30% | 90.89% | 92.08% |
+| draw_rect_bg | 7.17% | 7.70% | 4.26% |
+| draw_call 每次 | 14.96 µs | 13.05 µs | 128.4 µs |
+
+两轮的**份额**一致到 1–2 个百分点（绝对值随设备负载漂 30%，比值稳定）。
+
+### 8.5 计数（每帧，`full`，两轮相同）
+
+| 计数 | 值 | 说明 |
+|---|---|---|
+| visited cells | 1,920 | 80×24 |
+| drawTextRun 调用 | 1,920 | 每格样式都不同 → 每格一个 run，每 run 1 个字形 |
+| 背景 drawRect | 1,920 | 每格都有非默认底色 |
+| 光标 drawRect | 1 | 光标在最后一格 |
+| 字形数 | 1,920 | 与 cell 数相等 |
+| `measure_ascii` / bmp / supp | 1,920 / 0 / 0 | 全部命中 127 项 ASCII 表 |
+| `splits_style` | 1,920 | 每个 cell 都因样式变化断 run |
+| `splits_cursor` | 1 | 光标进出 |
+| `splits_font_width` | **446,725 / 460,800 = 96.9%（roboto）**；**0（mono）** | 比例字体把几乎每格推进 canvas.scale 路径 |
+| rowstyle 腿的调用数 | 25/帧 | 24 行 + 光标断一次 |
+
+### 8.6 固定开销 vs 每字形：两点拟合
+
+用同字形数、不同 run 长度的两条腿做线性拟合 `t(n) = a + b·n`（n = 每次调用的字形数）：
+
+| 轮 | t(1) | t(80) | 每次调用固定 a | 每字形 b | 固定占比 |
+|---|---|---|---|---|---|
+| 复现 1 | 11.60 µs | 122.06 µs | **10.20 µs** | 1.40 µs | 87.9% |
+| 复现 2 | 8.64 µs | 102.41 µs | **7.46 µs** | 1.19 µs | 86.3% |
+
+即：**一个 1 字形的 `canvas.drawTextRun` 里，86–88% 是「发起这次调用」的固定成本，只有 1.2–1.4 µs
+是字形本身**。把 1920 次调用合并成 25 次（字形数完全不变）：
+
+| 轮 | full@mono 每帧 | rowstyle 每帧 | 倍数 |
+|---|---|---|---|
+| 复现 1 | 24.51 ms | 3.31 ms | **7.40×** |
+| 复现 2 | 18.46 ms | 2.81 ms | **6.56×** |
+
+（rowstyle 腿同时把背景矩形从 1920 次降到 25 次，所以这 6.6–7.4× 是「调用次数」整包收益，
+其中字形阶段自身 855.8→122.9 ms = 6.96×。）
+
+### 8.7 本轮发现的实验前提：基线字体是比例字体
+
+- `Roboto-Regular.ttf`：`mFontWidth = measureText("X") = 15`；负载字符集 47 个字符中只有 **8 个**
+  的 advance 与该值相差 ≤1% → **96.9% 的 cell 触发 `fontWidthMismatch`**，每格都走
+  `canvas.save(); scale(...)` 重缩放路径。
+- `DroidSansMono.ttf`：47/47 一致，`splits_font_width=0`；同一批帧每帧快 **8.9%**（20.11 → 18.46 ms），
+  单次调用 10.47 → 9.73 µs（**+7.7%** 是缩放路径的代价）。
+- 影响：上一轮 §5 的**绝对** CPU 数字带约 7–9% 的缩放路径开销；**比值结论（B/A = 0.67 / 1.00）不受影响**，
+  因为两腿同字体同路径。「每格一次绘制调用」的结构在两种字体下都成立。
+- 这是本轮新增的边界，之前未记录：实验室默认字体不是终端常用的等宽字体。
+
+### 8.8 结论（明确回答「瓶颈在哪个阶段」）
+
+`full`（全屏真彩、每帧全重写、1920 格）下：
+
+1. **88.7–89.9% 的 render CPU 花在 `canvas.drawTextRun`**，每帧 1,920 次调用、每次 1 个字形。
+2. 其中 **86–88% 是「每次调用」的固定开销（7.5–10.2 µs）**，真正的字形光栅化只有 1.2–1.4 µs/字形。
+3. **7.3–7.6% 是背景 `drawRect`**（每帧 1,920 次，0.73–0.76 µs/次）。
+4. **模型侧（行扫描 + wcwidth + 样式解码 + run 构建 + advance 查表）只有 1.2–1.3%**（125 ns/cell）。
+   策略判定、取行、光标/选择区投影合计 ≤0.1%。
+5. 所以瓶颈**不在**解析/扫描/测量（measure 缓存已生效，渲染期 0 次 `measureText`），也**不在**字形本身，
+   而在**每格发起一次 Canvas 文本调用的固定成本**。可动的杠杆按量级排序：
+   减少 `drawTextRun` 调用数（合并同样式 run，本轮实测 6.6–7.4×）> 降低单次调用成本
+   （字形图集/位图缓存，未测）> 减少背景矩形调用数（约 7%）> 行级跳过（只在有稳定整行时按比例省，
+   且**不改变剩余每格的单位成本**）。
+6. 与 §5 的关系：跳过 8/24 行省 33% 的 cell → B/A = 0.67；剩下的 2/3 里仍有 88% 是 drawTextRun
+   调用开销。**「行级跳过」和「减少每格调用」是不同层的杠杆，可以叠加，不能互相替代。**
+
+### 8.9 边界（本轮新增）
+
+- 软件 Bitmap/Canvas（Skia CPU 光栅），不是 GPU/RenderThread；GPU 后端每次调用的固定成本可能不同。
+- 设备为共享机，跑测时 load average 19–20；绝对值跨轮漂 30%（20.11 vs 28.63 ms/帧），只用同轮份额、
+  中位 pass 与同进程 interleaved 的 `probe_ratio`（插桩版/基线 = 1.000–1.040，两轮证据）。
+- 阶段计时是墙钟 `nanoTime` 增量：进程被抢占时整段暂停会记到当时正在跑的阶段上（中位 pass + min/max
+  份额已缓解，未消除）。
+- `full` 是「每格都不同真彩样式」的最坏情况；真实屏幕上同样式连续出现时 run 会更长，本实验的
+  rowstyle 腿给出的是「同样式成组」的上界收益，不是线上预测。
+- 代理对/补充平面字符仍每帧 `measureText`（缓存不覆盖），本轮负载不含，未测。
+
+### 8.10 复现
+
+```sh
+cd /data/data/com.termux/files/home/fix/termux-beta-local-art
+python3 tools/local-art-render/run.py --mode all --passes 5 \
+  --out tools/local-art-render/evidence/stages-final-1-<UTC> \
+  --build-dir ~/.hermes/cache/scratch/termux-art-render/build-final1-<UTC>
+python3 tools/local-art-render/run.py --mode stages --passes 5 \
+  --out tools/local-art-render/evidence/stages-final-2-<UTC> \
+  --build-dir ~/.hermes/cache/scratch/termux-art-render/build-final2-<UTC>
+```
+
+证据：`evidence/stages-final-1-20261031T121548Z/`（全量门：equiv/负控/ABBA/帧配对/阶段）、
+`evidence/stages-final-2-20261031T121854Z/`（阶段复现）。主 DEX `3cc03148…`（147,092 B），
+插桩 DEX `e052c70c…`（150,156 B），插桩源码 `logs/instr_TerminalRenderer.java`（`a478fe2d…`）。
+`summary.json.stages[*]` 有每 pass 明细、中位 pass、份额 min/median/max、全部计数与 `font_advances`。
+
+**未完成（按用户指令延后）**：特殊内容负载 8 条（cjk-wide / combining / emoji / mixed-width-boundary /
+wide-last-column / cursor-on-wide / selection-over-wide / width-change-frame），以及「不取舍」B′ 腿。
+本轮没有留下半成品代码。

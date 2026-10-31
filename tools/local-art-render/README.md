@@ -17,6 +17,7 @@ python3 tools/local-art-render/run.py --mode build
 python3 tools/local-art-render/run.py --mode equiv --frames 48
 python3 tools/local-art-render/run.py --mode measure --frames 48 --rounds 4
 python3 tools/local-art-render/run.py --mode paired --frames 48 --passes 3
+python3 tools/local-art-render/run.py --mode stages --passes 5   # render() 阶段分解
 ```
 
 默认证据目录 `tools/local-art-render/evidence/run-<UTC>/`，构建目录
@@ -57,6 +58,27 @@ python3 tools/local-art-render/run.py --mode paired --frames 48 --passes 3
    时刻的 CPU 频率/热状态，用来交叉校验 ABBA 块在共享手机上的漂移；同时逐 pass 做最终
    全图像素比较。
 
+## 阶段分解（`--mode stages`）
+
+用**隔离插桩副本**回答「render() 的时间花在哪个阶段」，生产源码与冻结基线都不动：
+
+- `instrument.py` 以 15 个锚点向 `TerminalRenderer` 副本注入 `System.nanoTime` 计时和计数；
+  任一锚点不唯一即硬失败。插桩源码落在证据目录 `logs/instr_TerminalRenderer.java`，
+  并单独编译成 instr DEX（`build/instr-frozen`、`instr-classes`、`instr-dex`）。
+- **行为不变门**：同一进程里基线渲染器与插桩渲染器渲染同一批预构造帧到两张同尺寸保留
+  Bitmap，逐帧 `getPixels` + `Arrays.equals`。任何一帧不同即 rc=3——插桩只允许加计时。
+- 相位桶互斥且相加等于整次调用：`policy`（跳过判定）、`row_setup`（光标/选择列 + 取行）、
+  `row_body`（= `scan_runs` + `draw_call`）；`draw_call` 再拆 `paint_setup` / `paint_flags` /
+  `rect_bg` / `rect_cursor` / `glyph` / `other`。光标/选择区投影单独报（子集，不重复计）。
+- 每条腿三组前提：`full@roboto`（实验室基线字体）、`full@mono`（DroidSansMono，等宽）、
+  `full-rowstyle@mono`（同样 1920 格/字形，但每行一个样式 → 25 次绘制/帧，run 数控制）。
+- 噪声：阶段是墙钟 `nanoTime` 增量，共享机上被抢占的 pass 会整体偏大。`summary.json`
+  按 pass 汇总并给出**中位 pass** 与每个阶段份额的 min/median/max；引用中位 pass。
+- 覆盖门：中位 pass 的 `(policy+row_setup+row_body) / 进程 CPU` 必须落在 `[0.90, 1.10]`。
+
+`full-rowstyle` / `full-uniform` 只用于 stages 模式：`full-rowstyle` 每行一个样式、随机字形；
+`full-uniform` 每行一个样式且字形固定 `X`（在比例字体上也不触发 `fontWidthMismatch` 断 run）。
+
 ## 输出字段
 
 `BLOCK` 行（每腿每轮一条原始记录）：
@@ -74,5 +96,12 @@ python3 tools/local-art-render/run.py --mode paired --frames 48 --passes 3
 
 - 软件 Canvas 的 CPU 成本结构不等于硬件层/GPU 管线；跳过的行在真实分层画布上是否真能
   保留像素由调用方负责（本实验室用同一张保留型 Bitmap 模拟该前提）。
-- 未覆盖：JIT 关闭、列数变化/resize、alternate screen、选择区域、反相视频、GPU 后端。
+- **字体前提**：默认负载字体 `Roboto-Regular.ttf` 是比例字体，`mFontWidth` 取 `measureText("X")=15`，
+  负载字符集里只有 8/47 个字符的 advance 与该值一致 → 96.9% 的 cell 触发 `fontWidthMismatch`，
+  每格走一次 `canvas.save(); scale(...)`。`--mode stages` 的 `full@mono` 腿用
+  `DroidSansMono.ttf`（47/47 一致、0 次重缩放）对照，同帧每帧快约 9%。
+- 阶段计时用 `System.nanoTime`：进程被抢占时整段暂停会记到当时正在跑的阶段上；共享机上必须
+  看中位 pass 与份额区间，不要引用单 pass 绝对值。
+- 未覆盖：JIT 关闭、列数变化/resize、alternate screen、选择区域负载、反相视频、GPU 后端、
+  代理对/补充平面字符（缓存不覆盖，仍每帧 `measureText`）。
 - `full` 负载下 B 腿没有可跳过的行——这是结构事实，不是测量误差。

@@ -52,6 +52,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import instrument
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 DEFAULT_REV = "0b5e92864888b5c960b013d6a72bf48b7353d157"
@@ -62,7 +64,24 @@ VIEW_FILES = [
     "terminal-view/src/main/java/com/termux/view/TerminalRowSkipPolicy.java",
     "terminal-view/src/main/java/com/termux/view/TerminalRenderStepMetrics.java",
 ]
+RENDERER_REL = "terminal-view/src/main/java/com/termux/view/TerminalRenderer.java"
 MAIN_CLASS = "com.termux.terminal.LocalArtRender"
+WORKLOADS = ("full", "mixed")
+FONT_ROBOTO = "/system/fonts/Roboto-Regular.ttf"
+FONT_MONO = "/system/fonts/DroidSansMono.ttf"
+# Phase-decomposition runs. The same frame bytes, three renderer situations:
+#   full@roboto       - the lab's pinned baseline font (proportional: the
+#                       renderer rescales ~every cell through fontWidthMismatch)
+#   full@mono         - a true monospace terminal font: same cells, same style
+#                       churn, but no per-cell rescale
+#   full-rowstyle@mono- identical frame bytes and glyph mix, but one style per
+#                       row, so the renderer emits ~24 runs of 80 glyphs instead
+#                       of 1920 runs of 1 glyph (per-call vs per-glyph control)
+STAGE_RUNS = (
+    ("full@roboto", "full", FONT_ROBOTO),
+    ("full@mono", "full", FONT_MONO),
+    ("full-rowstyle@mono", "full-rowstyle", FONT_MONO),
+)
 APP_PROCESS = "/system/bin/app_process64"
 SCRATCH_BASE = Path.home() / ".hermes" / "cache" / "scratch" / "termux-art-render"
 D8 = Path.home() / "android-sdk" / "build-tools" / "35.0.0" / "lib" / "d8.jar"
@@ -209,6 +228,27 @@ def build_jni(build_dir, log_path):
     return {"rc": rc, "seconds": secs, "path": str(lib), "sha256": sha_file(lib)}
 
 
+def build_instrumented(frozen, build, harness_sources, out):
+    """Compile an isolated copy of the frozen tree with phase timers injected.
+
+    The copy lives under the build dir; the frozen tree, the worktree and the
+    production source are never modified. The exact instrumented source is
+    written into the evidence dir for audit.
+    """
+    inst_root = build / "inst-frozen"
+    shutil.copytree(frozen, inst_root)
+    dest = inst_root / RENDERER_REL
+    os.chmod(dest, 0o644)
+    patched, applied = instrument.patch_renderer(dest.read_text())
+    dest.write_text(patched)
+    os.chmod(dest, 0o444)
+    (out / "logs" / "instr_TerminalRenderer.java").write_text(patched)
+    classes = build / "inst-classes"
+    info = build_compile(inst_root, classes, harness_sources, out / "logs" / "javac_instr.log")
+    dex = build_dex(classes, build / "inst-dex", out / "logs" / "d8_instr.log")
+    return info, dex, applied
+
+
 # ------------------------------------------------------------------ mutation
 
 def write_mutated_policy(frozen_policy, dest):
@@ -304,9 +344,72 @@ def summarise_measure(blocks):
     return result
 
 
+STAGE_TOP = ("policy_nanos", "row_setup_nanos", "row_body_nanos")
+STAGE_SUB = ("draw_call_nanos", "paint_nanos", "paint_flags_nanos", "rect_bg_nanos",
+             "rect_cursor_nanos", "glyph_nanos", "measure_nanos", "projection_nanos")
+
+
+def summarise_stages(frames):
+    """Per-pass phase sums, plus the median pass.
+
+    Phase times are System.nanoTime() deltas, so a descheduled process gets the
+    whole preemption interval charged to whichever phase was running. On a
+    shared phone one pass can therefore be inflated badly. The median pass (by
+    process CPU of that pass) is the number to quote; per-phase min/median/max
+    shares across passes show how stable it is.
+    """
+    passes = {}
+    for r in frames:
+        passes.setdefault(int(r["pass"]), []).append(r)
+    out = []
+    for p, rows in sorted(passes.items()):
+        sums = {"pass": p, "frames": len(rows)}
+        for key in ("cpu_ref_nanos", "cpu_inst_nanos") + STAGE_TOP + STAGE_SUB:
+            sums[key] = sum(int(r.get(key, 0)) for r in rows)
+        base = sums["cpu_inst_nanos"]
+        draw = sums["draw_call_nanos"]
+        sub = (sums["paint_nanos"] + sums["paint_flags_nanos"] + sums["rect_bg_nanos"]
+               + sums["rect_cursor_nanos"] + sums["glyph_nanos"])
+        shares = {
+            "policy": sums["policy_nanos"],
+            "row_setup": sums["row_setup_nanos"],
+            "scan_runs": sums["row_body_nanos"] - draw,
+            "draw_call": draw,
+            "draw_paint_setup": sums["paint_nanos"],
+            "draw_paint_flags": sums["paint_flags_nanos"],
+            "draw_rect_bg": sums["rect_bg_nanos"],
+            "draw_rect_cursor": sums["rect_cursor_nanos"],
+            "draw_glyph": sums["glyph_nanos"],
+            "draw_other": draw - sub,
+            "projection_runs": sums["projection_nanos"],
+        }
+        sums["phase_nanos"] = shares
+        sums["shares"] = {k: (v / base if base else None) for k, v in shares.items()}
+        sums["coverage"] = ((sums["policy_nanos"] + sums["row_setup_nanos"]
+                             + sums["row_body_nanos"]) / base) if base else None
+        out.append(sums)
+    return out
+
+
+def pick_median_pass(per_pass):
+    if not per_pass:
+        return None
+    return sorted(per_pass, key=lambda p: p["cpu_inst_nanos"])[len(per_pass) // 2]
+
+
+def stage_share_range(per_pass, name):
+    values = [p["shares"][name] for p in per_pass
+              if p["shares"].get(name) is not None]
+    if not values:
+        return None
+    values.sort()
+    return {"min": values[0], "median": values[len(values) // 2], "max": values[-1]}
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", default="all", choices=["all", "build", "equiv", "measure", "paired"])
+    ap.add_argument("--mode", default="all",
+                    choices=["all", "build", "equiv", "measure", "paired", "stages"])
     ap.add_argument("--out", default=None)
     ap.add_argument("--build-dir", default=None)
     ap.add_argument("--rev", default=DEFAULT_REV)
@@ -357,9 +460,16 @@ def main():
         record["build"]["mutant_javac"] = mutant_build
         record["build"]["mutant_dex"] = mutant_dex
 
+        # Isolated phase-instrumented build (same frozen tree, timers injected).
+        inst_javac, inst_dex, inst_steps = build_instrumented(frozen, build, harness_sources, out)
+        record["build"]["instr_javac"] = inst_javac
+        record["build"]["instr_dex"] = inst_dex
+        record["instrumentation"] = {"file": RENDERER_REL, "steps": inst_steps,
+                                     "source_copy": str(out / "logs" / "instr_TerminalRenderer.java")}
+
         seq = 0
         if args.mode in ("all", "equiv"):
-            for workload in ("full", "mixed"):
+            for workload in WORKLOADS:
                 seq += 1
                 r = run_harness("equiv_" + workload, dex["dex"], jni["path"],
                                 ["--mode", "equiv", "--workload", workload,
@@ -412,6 +522,33 @@ def main():
                     "rc": r["rc"], "record": find_record(r, "PAIRED"),
                     "passes": [x for x in parse_records(r["stdout"]) if x["_tag"] == "PAIRED_PASS"],
                     "log": r["log"], "runtime": find_record(r, "RUNTIME")}
+
+        if args.mode in ("all", "stages"):
+            for label, workload, font in STAGE_RUNS:
+                seq += 1
+                r = run_harness("stages_" + label.replace("@", "_"), inst_dex["dex"], jni["path"],
+                                ["--mode", "stages", "--workload", workload, "--font", font,
+                                 "--frames", str(args.frames), "--passes", str(args.passes),
+                                 "--cpu-lib", jni["path"]],
+                                out, seq)
+                commands.append({k: r[k] for k in ("label", "argv", "rc", "seconds", "log")})
+                frames = [x for x in parse_records(r["stdout"]) if x["_tag"] == "STAGE_FRAME"]
+                phases = [x for x in parse_records(r["stdout"]) if x["_tag"] == "STAGES_PHASE"]
+                per_pass = summarise_stages(frames)
+                record.setdefault("stages", {})[label] = {
+                    "rc": r["rc"], "workload": workload, "font": font,
+                    "record": find_record(r, "STAGES"),
+                    "counts": find_record(r, "STAGES_COUNTS"),
+                    "phases": {p["name"]: p for p in phases},
+                    "per_pass": per_pass,
+                    "median_pass": pick_median_pass(per_pass),
+                    "share_ranges": {p["name"]: stage_share_range(per_pass, p["name"])
+                                     for p in phases},
+                    "frame_records": frames,
+                    "log": r["log"], "runtime": find_record(r, "RUNTIME"),
+                    "geometry": find_record(r, "GEOMETRY"),
+                    "font_advances": find_record(r, "FONT_ADVANCES"),
+                    "workload_record": find_record(r, "WORKLOAD")}
 
     except (UsageError, StageError) as exc:
         record["fatal"] = str(exc)
@@ -470,6 +607,77 @@ def main():
             else:
                 check(all(s > 0 for s in b_skips), "mixed workload leg B skipped no rows: %s" % b_skips)
 
+    stages = record.get("stages", {})
+    if stages:
+        total_frames = args.passes * args.frames
+        for label, entry in stages.items():
+            rec = entry.get("record") or {}
+            counts = entry.get("counts") or {}
+            wl = entry.get("workload")
+            check(entry["rc"] == 0, "stages %s rc=%d" % (label, entry["rc"]))
+            # The gate that makes the numbers usable: byte-identical pixels vs
+            # the uninstrumented baseline on every measured frame.
+            check(rec.get("pixel_mismatch_frames") == "0",
+                  "stages %s instrumentation changed pixels on %s frames"
+                  % (label, rec.get("pixel_mismatch_frames")))
+            check(int(rec.get("frames_total", "0")) == total_frames,
+                  "stages %s frames_total=%s expected %d" % (label, rec.get("frames_total"), total_frames))
+            total = int(rec.get("cpu_inst_nanos", "0"))
+            median_pass = entry.get("median_pass") or {}
+            per_pass = entry.get("per_pass") or []
+            check(total > 0, "stages %s cpu_inst not positive" % label)
+            # The determinism gates above are the hard ones. Phase *times* are
+            # wall-clock deltas on a shared phone, so a single descheduled pass
+            # can inflate any bucket; gate on the median pass of the run.
+            coverage = median_pass.get("coverage")
+            check(coverage is not None and 0.90 <= coverage <= 1.10,
+                  "stages %s median-pass coverage=%s outside [0.90,1.10]" % (label, coverage))
+            for p in per_pass:
+                check(0.50 <= p["coverage"] <= 2.00,
+                      "stages %s pass %d coverage %.3f out of sanity band"
+                      % (label, p["pass"], p["coverage"]))
+            probe = float(rec.get("probe_ratio", "nan"))
+            check(0.85 <= probe <= 1.20, "stages %s probe_ratio=%.4f out of range" % (label, probe))
+            cells = 80 * 24 * total_frames
+            check(int(counts.get("cells", "-1")) == cells,
+                  "stages %s cells=%s expected %d" % (label, counts.get("cells"), cells))
+            check(int(counts.get("glyph_chars", "-1")) == cells,
+                  "stages %s glyph_chars=%s expected %d" % (label, counts.get("glyph_chars"), cells))
+            # ASCII-only full workload: every advance must be served by the
+            # precomputed asciiMeasures table, never by Paint.measureText.
+            check(int(counts.get("measure_ascii", "-1")) == cells,
+                  "stages %s measure_ascii=%s expected %d" % (label, counts.get("measure_ascii"), cells))
+            check(int(counts.get("measure_bmp_misses", "-1")) == 0, "stages %s bmp cache miss" % label)
+            check(int(counts.get("measure_supp", "-1")) == 0, "stages %s supplementary measure" % label)
+            if wl == "full":
+                check(int(counts.get("draw_calls", "-1")) == cells, "stages %s draw_calls != cells" % label)
+                check(int(counts.get("rect_bg_calls", "-1")) == cells, "stages %s rect_bg_calls != cells" % label)
+                check(int(counts.get("rect_cursor_calls", "-1")) == total_frames,
+                      "stages %s rect_cursor_calls=%s expected %d"
+                      % (label, counts.get("rect_cursor_calls"), total_frames))
+            elif wl is not None and wl.startswith("full-"):
+                # Row-style control: ~1 run per row plus the cursor split, so
+                # 24..27 calls per frame instead of 1920.
+                calls = int(counts.get("draw_calls", "-1"))
+                check(24 * total_frames <= calls <= 27 * total_frames,
+                      "stages %s draw_calls=%s outside [24,27]x%d frames"
+                      % (label, counts.get("draw_calls"), total_frames))
+                check(int(counts.get("rect_bg_calls", "-1")) == calls,
+                      "stages %s rect_bg_calls=%s != draw_calls=%d"
+                      % (label, counts.get("rect_bg_calls"), calls))
+            # fontWidthMismatch split accounting must follow the font: a true
+            # monospace face never rescales, the proportional baseline face
+            # rescales almost every cell.
+            splits_font_width = int(counts.get("splits_font_width", "-1"))
+            if entry.get("font") == FONT_MONO:
+                check(splits_font_width == 0,
+                      "stages %s mono font produced %d font-width splits"
+                      % (label, splits_font_width))
+            else:
+                check(splits_font_width > cells // 2,
+                      "stages %s proportional font produced only %d font-width splits"
+                      % (label, splits_font_width))
+
     record["summary"] = summarise_measure(
         [b for e in measure.values() for b in e["blocks"]]) if measure else {}
     record["failures"] = failures
@@ -504,6 +712,30 @@ def main():
                      rnd["block_cpu_ratio_b_over_a"], rnd["b_skipped_rows"],
                      rnd["a_render_cpu_nanos_mean"] / 1e6,
                      rnd["b_render_cpu_nanos_mean"] / 1e6))
+    for workload, entry in record.get("stages", {}).items():
+        rec = entry.get("record") or {}
+        counts = entry.get("counts") or {}
+        mp = entry.get("median_pass") or {}
+        print("STAGES\t%s\trc=%d\tpasses=%s\tmedian_pass=%s\tcpu_ref_ms=%.3f\tcpu_inst_ms=%.3f"
+              "\tcoverage=%.4f\tprobe_ratio=%s\tdraw_calls=%s\tcells=%s"
+              "\tpixel_mismatch_frames=%s\tclock_pair_ns=%s"
+              % (workload, entry["rc"], rec.get("passes"), mp.get("pass"),
+                 int(mp.get("cpu_ref_nanos", 0)) / 1e6, int(mp.get("cpu_inst_nanos", 0)) / 1e6,
+                 mp.get("coverage", float("nan")), rec.get("probe_ratio"),
+                 counts.get("draw_calls"), counts.get("cells"),
+                 rec.get("pixel_mismatch_frames"), rec.get("clock_pair_nanos")))
+        for name, rng in entry["share_ranges"].items():
+            phase = entry["phases"][name]
+            nanos = mp["phase_nanos"][name]
+            occ = int(phase.get("occurrences", "0"))
+            # Java aggregates occurrences over every pass; phase nanos here are
+            # the median pass only, so scale the denominator to one pass.
+            occ_pass = occ // max(1, len(entry.get("per_pass") or [1]))
+            print("STAGE_PHASE\t%s\t%s\tms=%.3f\tns_each=%.1f\tshare=%.4f"
+                  "\tshare_min=%.4f\tshare_max=%.4f\tcount=%s"
+                  % (workload, name, nanos / 1e6,
+                     (nanos / occ_pass) if occ_pass else float("nan"),
+                     rng["median"], rng["min"], rng["max"], phase["count"]))
     for failure in failures:
         print("FAIL\t" + failure)
     print("VERDICT\t%s\tout=%s" % (record["verdict"], out))
