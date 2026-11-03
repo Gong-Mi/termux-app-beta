@@ -53,6 +53,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import candidate
+import candidate_atlas
 import instrument
 
 HERE = Path(__file__).resolve().parent
@@ -298,6 +299,34 @@ def build_paint_candidate(frozen, build, harness_sources, out):
             "steps": {"candidate": cand_steps, "broken": broken_steps}}
 
 
+def build_atlas_candidate(frozen, build, harness_sources, out):
+    """Same dual-class trick as build_paint_candidate, but the candidate change
+    is the glyph atlas (candidate_atlas.py) and the negative control disables
+    anti-alias inside tiles."""
+    root = build / "atlas-frozen"
+    shutil.copytree(frozen, root)
+    base = root / RENDERER_REL
+    source = base.read_text()
+    cand_src, cand_steps = candidate_atlas.apply_atlas(source, candidate.CAND_CLASS)
+    broken_src, _ = candidate_atlas.apply_atlas(source, candidate.BROKEN_CLASS)
+    broken_src, broken_steps = candidate_atlas.break_antialias(broken_src)
+    classes = []
+    for name, body in ((candidate.CAND_CLASS, cand_src), (candidate.BROKEN_CLASS, broken_src)):
+        dest = base.parent / (name + ".java")
+        dest.write_text(body)
+        os.chmod(dest, 0o444)
+        copy = out / "logs" / ("atlas_" + name + ".java")
+        copy.write_text(body)
+        classes.append({"class": "com.termux.view." + name, "path": str(dest),
+                        "evidence_copy": str(copy),
+                        "sha256": hashlib.sha256(body.encode("utf-8")).hexdigest()})
+    info = build_compile(root, build / "atlas-classes", harness_sources,
+                         out / "logs" / "javac_atlas.log")
+    dex = build_dex(build / "atlas-classes", build / "atlas-dex", out / "logs" / "d8_atlas.log")
+    return {"dex": dex, "javac": info, "classes": classes,
+            "steps": {"candidate": cand_steps, "broken": broken_steps}}
+
+
 # ------------------------------------------------------------------ mutation
 
 def write_mutated_policy(frozen_policy, dest):
@@ -521,7 +550,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", default="all",
                     choices=["all", "build", "equiv", "measure", "paired", "stages",
-                             "paint", "paintcpu", "paintall"])
+                             "paint", "paintcpu", "paintall",
+                             "atlas", "atlascpu", "atlasall"])
     ap.add_argument("--out", default=None)
     ap.add_argument("--build-dir", default=None)
     ap.add_argument("--rev", default=DEFAULT_REV)
@@ -561,6 +591,7 @@ def main():
         need_lab = args.mode in ("all", "build", "equiv", "measure", "paired", "stages")
         need_stages = args.mode in ("all", "build", "stages")
         need_paint = args.mode in ("paint", "paintcpu", "paintall", "build")
+        need_atlas = args.mode in ("atlas", "atlascpu", "atlasall", "build")
         need_policy_mutant = args.mode in ("all", "build", "equiv", "paint", "paintall")
 
         jni = build_jni(build / "lib", out / "logs" / "clang_jni.log")
@@ -768,6 +799,65 @@ def main():
                     "passes": [x for x in parse_records(r["stdout"])
                                if x["_tag"] == "PAINT_PAIRED_PASS"],
                     "log": r["log"], "runtime": find_record(r, "RUNTIME")}
+
+        # ------------------------------------------------ leg D: glyph atlas
+        atlas = None
+        if need_atlas:
+            atlas = build_atlas_candidate(frozen, build, base_harness + paint_harness, out)
+            record["build"]["atlas_javac"] = atlas["javac"]
+            record["build"]["atlas_dex"] = atlas["dex"]
+            record["atlas_candidate"] = {"classes": atlas["classes"], "steps": atlas["steps"]}
+
+        if atlas is not None and args.mode in ("atlas", "atlasall"):
+            atlas_dex = atlas["dex"]["dex"]
+            for workload in ("full", "mixed", "full-attrs", "cjk"):
+                seq += 1
+                r = run_harness("atlas_equiv_" + workload, atlas_dex, jni["path"],
+                                ["--mode", "equiv", "--workload", workload,
+                                 "--frames", str(args.frames), "--cpu-lib", jni["path"]],
+                                out, seq, main_class=PAINT_MAIN)
+                commands.append({k: r[k] for k in ("label", "argv", "rc", "seconds", "log")})
+                record.setdefault("atlas_equiv", {})[workload] = {
+                    "rc": r["rc"], "record": find_record(r, "PAINT_EQUIV"),
+                    "classes": find_record(r, "PAINT_CLASSES"),
+                    "counters": find_record(r, "PAINT_COUNTS"),
+                    "runtime": find_record(r, "RUNTIME"), "log": r["log"]}
+            # Candidate-specific negative control: tiles without anti-alias.
+            seq += 1
+            r = run_harness("atlas_negctl_aa_full", atlas_dex, jni["path"],
+                            ["--mode", "equiv", "--workload", "full",
+                             "--frames", str(args.frames), "--cpu-lib", jni["path"],
+                             "--mutation", "broken-bold-guard"],
+                            out, seq, main_class=PAINT_MAIN)
+            commands.append({k: r[k] for k in ("label", "argv", "rc", "seconds", "log")})
+            record.setdefault("atlas_negctl", {})["full"] = {
+                "rc": r["rc"], "record": find_record(r, "PAINT_EQUIV"), "log": r["log"]}
+
+        if atlas is not None and args.mode in ("atlascpu", "atlasall"):
+            atlas_dex = atlas["dex"]["dex"]
+            for workload in ("full", "mixed"):
+                seq += 1
+                r = run_harness("atlas_abba_" + workload, atlas_dex, jni["path"],
+                                ["--mode", "abba", "--workload", workload,
+                                 "--frames", str(args.frames), "--rounds", str(args.rounds),
+                                 "--cpu-lib", jni["path"]],
+                                out, seq, main_class=PAINT_MAIN)
+                commands.append({k: r[k] for k in ("label", "argv", "rc", "seconds", "log")})
+                record.setdefault("atlas_abba", {})[workload] = {
+                    "rc": r["rc"],
+                    "blocks": [x for x in parse_records(r["stdout"]) if x["_tag"] == "PAINT_BLOCK"],
+                    "record": find_record(r, "PAINT_ABBA"), "log": r["log"]}
+                seq += 1
+                r = run_harness("atlas_paired_" + workload, atlas_dex, jni["path"],
+                                ["--mode", "paired", "--workload", workload,
+                                 "--frames", str(args.frames), "--passes", str(args.passes),
+                                 "--cpu-lib", jni["path"]],
+                                out, seq, main_class=PAINT_MAIN)
+                commands.append({k: r[k] for k in ("label", "argv", "rc", "seconds", "log")})
+                record.setdefault("atlas_paired", {})[workload] = {
+                    "rc": r["rc"], "record": find_record(r, "PAINT_PAIRED"),
+                    "passes": [x for x in parse_records(r["stdout"])
+                               if x["_tag"] == "PAINT_PAIRED_PASS"], "log": r["log"]}
 
     except (UsageError, StageError) as exc:
         record["fatal"] = str(exc)
@@ -983,6 +1073,47 @@ def main():
         check(rec.get("pixel_match") == "1", "paint paired %s pixel mismatch" % workload)
         check(int(rec.get("cpu_a_nanos", "0")) > 0, "paint paired %s cpu_a not positive" % workload)
         check(int(rec.get("cpu_c_nanos", "0")) > 0, "paint paired %s cpu_c not positive" % workload)
+
+    # ------------------------------------------------- leg D (glyph atlas)
+    atlas_abba_summary = {}
+    for workload, entry in record.get("atlas_equiv", {}).items():
+        rec = entry.get("record") or {}
+        cls = entry.get("classes") or {}
+        check(entry["rc"] == 0, "atlas equiv %s rc=%d" % (workload, entry["rc"]))
+        check(cls.get("same_class") == "0",
+              "atlas equiv %s: both legs resolved to the same class" % workload)
+        check(rec.get("result") == "OK", "atlas equiv %s result=%s" % (workload, rec.get("result")))
+        check(rec.get("differing_frames") == "0",
+              "atlas equiv %s differing_frames=%s" % (workload, rec.get("differing_frames")))
+    for workload, entry in record.get("atlas_negctl", {}).items():
+        rec = entry.get("record") or {}
+        check(entry["rc"] == 0, "atlas negctl %s rc=%d" % (workload, entry["rc"]))
+        check(rec.get("result") == "MISMATCH",
+              "atlas negctl %s: no-AA tiles NOT detected" % workload)
+        check(int(rec.get("differing_frames", "0")) >= 1,
+              "atlas negctl %s differing_frames=%s" % (workload, rec.get("differing_frames")))
+    for workload, entry in record.get("atlas_abba", {}).items():
+        check(entry["rc"] == 0, "atlas abba %s rc=%d" % (workload, entry["rc"]))
+        blocks = entry["blocks"]
+        check(len(blocks) == args.rounds * 4,
+              "atlas abba %s expected %d blocks, got %d" % (workload, args.rounds * 4, len(blocks)))
+        hashes = {b["final_pixel_hash"] for b in blocks}
+        check(len(hashes) == 1, "atlas abba %s final hashes differ: %s" % (workload, hashes))
+        for b in blocks:
+            check(int(b["render_cpu_nanos"]) > 0, "atlas abba %s block cpu not positive" % workload)
+        atlas_abba_summary[workload] = summarise_paint_abba(blocks)
+    for workload, entry in record.get("atlas_paired", {}).items():
+        rec = entry.get("record") or {}
+        check(entry["rc"] == 0, "atlas paired %s rc=%d" % (workload, entry["rc"]))
+        check(rec.get("pixel_match") == "1", "atlas paired %s pixel mismatch" % workload)
+
+    if record.get("atlas_equiv") or record.get("atlas_abba"):
+        record["atlas_summary"] = {
+            "equiv": {w: e.get("record") for w, e in record.get("atlas_equiv", {}).items()},
+            "counters": {w: e.get("counters") for w, e in record.get("atlas_equiv", {}).items()},
+            "abba_per_round": atlas_abba_summary,
+            "paired": {w: e.get("record") for w, e in record.get("atlas_paired", {}).items()},
+        }
 
     record["paint_summary"] = {
         "setters": paint_setters,

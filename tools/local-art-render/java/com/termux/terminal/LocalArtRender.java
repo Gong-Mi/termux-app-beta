@@ -48,6 +48,7 @@ public final class LocalArtRender {
     static final int TEXT_SIZE = 24;
     static final long SEED = 0x5EED20261031L;
     static final String CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#@%&*+=<>?/";
+    static final String CJK_CHARS = "界中文混排测试终端渲染字符宽度表";
 
     /** Workload label of this process, used in every emitted record. */
     static String WORKLOAD = "unset";
@@ -231,7 +232,8 @@ public final class LocalArtRender {
                 if (attrs) appendAttrSgr(sb, h);
                 sb.append("\033[38;2;").append(fr).append(';').append(fg).append(';').append(fb).append('m');
                 sb.append("\033[48;2;").append(br).append(';').append(bg).append(';').append(bb).append('m');
-                sb.append(sameGlyph ? 'X' : CHARS.charAt((int) ((h >>> 48) % CHARS.length())));
+                final String glyphChars = "cjk".equals(workload) ? CJK_CHARS : CHARS;
+                sb.append(sameGlyph ? 'X' : glyphChars.charAt((int) ((h >>> 48) % glyphChars.length())));
             }
         }
         return sb.toString();
