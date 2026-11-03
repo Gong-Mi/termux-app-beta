@@ -51,6 +51,8 @@ def main():
     ap.add_argument('--rev', default=DEFAULT_REV)
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--only', default=None, help='substring filter for test class names')
+    ap.add_argument('--extra-test-dir', type=Path, default=None,
+                    help='tool-side test sources compiled and run alongside the module tests')
     args = ap.parse_args()
     out = args.out.resolve(); out.mkdir(parents=True, exist_ok=False)
     module = args.module
@@ -67,6 +69,12 @@ def main():
             manifest[rel] = hashlib.sha256(data).hexdigest()
     for d in main_dirs: freeze_dir(d)
     freeze_dir(test_dir)
+    if args.extra_test_dir:
+        for p in sorted(Path(args.extra_test_dir).rglob('*.java')):
+            q = frozen / 'extra-tests' / p.name
+            q.parent.mkdir(parents=True, exist_ok=True)
+            q.write_bytes(p.read_bytes())
+            manifest['tool:' + p.name] = hashlib.sha256(p.read_bytes()).hexdigest()
     (out / 'SOURCE-MANIFEST.json').write_text(json.dumps({'rev': args.rev, 'files': manifest}, indent=1) + '\n')
 
     # ArtJUnitMain wrapper lives with the tool; freeze into the build.
@@ -91,6 +99,8 @@ def main():
     if r.returncode: raise SystemExit('main javac failed, see ' + str(out / 'javac-main.log'))
     testcls = out / 'test-classes'; testcls.mkdir()
     test_srcs = sorted(str(p) for p in (frozen / test_dir).rglob('*.java')) + [str(wrapper)]
+    if args.extra_test_dir:
+        test_srcs += sorted(str(p) for p in (frozen / 'extra-tests').rglob('*.java'))
     r = subprocess.run(['javac', '--release', '11', '-encoding', 'UTF-8',
                         '-cp', cp + os.pathsep + str(maincls), '-d', str(testcls), *test_srcs],
                        capture_output=True, text=True)
@@ -108,7 +118,10 @@ def main():
     dexfile = dex / 'classes.dex'; dexfile.chmod(0o444)
 
     names = []
-    for p in sorted((frozen / test_dir).rglob('*.java')):
+    test_files = sorted((frozen / test_dir).rglob('*.java'))
+    if args.extra_test_dir:
+        test_files += sorted((frozen / 'extra-tests').rglob('*.java'))
+    for p in test_files:
         s = p.read_text()
         if 'extends TestCase' in s or 'extends TerminalTestCase' in s or '@Test' in s or 'void test' in s:
             pkg = re.search(r'^package ([\w.]+);', s, re.M).group(1)
