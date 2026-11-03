@@ -34,7 +34,7 @@ CHUNK_NEW = '''    private void processChunk(byte[] buffer, int start, int end) 
         int i = start;
         while (i < end) {
             byte b = buffer[i];
-            if (mUtf8ToFollow == 0 && mEscapeState == ESC_NONE
+            if (mEscapeState == ESC_NONE && mUtf8ToFollow == 0
                     && !(mUseLineDrawingUsesG0 ? mUseLineDrawingG0 : mUseLineDrawingG1)
                     && b >= 32 && b < 127) {
                 // LAB CANDIDATE: bulk plain-ASCII run, same emitCodePoint semantics.
