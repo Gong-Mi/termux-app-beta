@@ -206,7 +206,7 @@ public final class ExtraKeysView extends GridLayout {
     protected ScheduledExecutorService mScheduledExecutor;
     protected Handler mHandler;
     protected SpecialButtonsLongHoldRunnable mSpecialButtonsLongHoldRunnable;
-    protected int mLongPressCount;
+    protected volatile int mLongPressCount;
 
 
     public ExtraKeysView(Context context, AttributeSet attrs) {
@@ -538,10 +538,12 @@ public final class ExtraKeysView extends GridLayout {
         if (mRepetitiveKeys.contains(buttonInfo.getKey())) {
             // Auto repeat key if long pressed until ACTION_UP stops it by calling stopScheduledExecutors.
             // Currently, only one (last) repeat key can run at a time. Old ones are stopped.
+            if (mHandler == null)
+                mHandler = new Handler(Looper.getMainLooper());
             mScheduledExecutor = Executors.newSingleThreadScheduledExecutor();
             mScheduledExecutor.scheduleWithFixedDelay(() -> {
                 mLongPressCount++;
-                onExtraKeyButtonClick(view, buttonInfo, button);
+                mHandler.post(() -> onExtraKeyButtonClick(view, buttonInfo, button));
             }, mLongPressTimeout, mLongPressRepeatDelay, TimeUnit.MILLISECONDS);
         } else if (isSpecialButton(buttonInfo)) {
             // Lock the key if long pressed by running mSpecialButtonsLongHoldRunnable after
@@ -567,6 +569,16 @@ public final class ExtraKeysView extends GridLayout {
             mHandler.removeCallbacks(mSpecialButtonsLongHoldRunnable);
             mSpecialButtonsLongHoldRunnable = null;
         }
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        super.onDetachedFromWindow();
+        stopScheduledExecutors();
+        if (mHandler != null) {
+            mHandler.removeCallbacksAndMessages(null);
+        }
+        dismissPopup();
     }
 
     public class SpecialButtonsLongHoldRunnable implements Runnable {

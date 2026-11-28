@@ -179,6 +179,8 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
 
         SystemEventReceiver.unregisterPackageUpdateEvents(this);
 
+        mHandler.removeCallbacksAndMessages(null);
+
         runStopForeground();
     }
 
@@ -339,12 +341,12 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         Logger.logDebug(LOG_TAG, "Releasing WakeLocks");
 
         if (mWakeLock != null) {
-            mWakeLock.release();
+            if (mWakeLock.isHeld()) mWakeLock.release();
             mWakeLock = null;
         }
 
         if (mWifiLock != null) {
-            mWifiLock.release();
+            if (mWifiLock.isHeld()) mWifiLock.release();
             mWifiLock = null;
         }
 
@@ -507,19 +509,21 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
     @Override
     public void onAppShellExited(final AppShell termuxTask) {
         mHandler.post(() -> {
-            if (termuxTask != null) {
-                ExecutionCommand executionCommand = termuxTask.getExecutionCommand();
+            synchronized (TermuxService.this) {
+                if (termuxTask != null) {
+                    ExecutionCommand executionCommand = termuxTask.getExecutionCommand();
 
-                Logger.logVerbose(LOG_TAG, "The onTermuxTaskExited() callback called for \"" + executionCommand.getCommandIdAndLabelLogString() + "\" TermuxTask command");
+                    Logger.logVerbose(LOG_TAG, "The onTermuxTaskExited() callback called for \"" + executionCommand.getCommandIdAndLabelLogString() + "\" TermuxTask command");
 
-                // If the execution command was started for a plugin, then process the results
-                if (executionCommand != null && executionCommand.isPluginExecutionCommand)
-                    TermuxPluginUtils.processPluginExecutionCommandResult(this, LOG_TAG, executionCommand);
+                    // If the execution command was started for a plugin, then process the results
+                    if (executionCommand != null && executionCommand.isPluginExecutionCommand)
+                        TermuxPluginUtils.processPluginExecutionCommandResult(this, LOG_TAG, executionCommand);
 
-                mShellManager.mTermuxTasks.remove(termuxTask);
+                    mShellManager.mTermuxTasks.remove(termuxTask);
+                }
+
+                updateNotification();
             }
-
-            updateNotification();
         });
     }
 
@@ -639,7 +643,7 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
 
     /** Callback received when a {@link TermuxSession} finishes. */
     @Override
-    public void onTermuxSessionExited(final TermuxSession termuxSession) {
+    public synchronized void onTermuxSessionExited(final TermuxSession termuxSession) {
         if (termuxSession != null) {
             ExecutionCommand executionCommand = termuxSession.getExecutionCommand();
 
