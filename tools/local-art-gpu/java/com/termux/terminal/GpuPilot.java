@@ -22,6 +22,11 @@ public final class GpuPilot {
     static final String FONT = "/system/fonts/DroidSansMono.ttf";
 
     public static void main(String[] args) throws Exception {
+        // Bare app_process has no zygote font preload; on HyperOS (Android 17) every Typeface use
+        // throws "not fully initialized" via a MIUI hook until the system font map is loaded.
+        java.lang.reflect.Method loadFonts = Typeface.class.getDeclaredMethod("loadPreinstalledSystemFontMap");
+        loadFonts.setAccessible(true);
+        loadFonts.invoke(null);
         String mode = args.length > 0 ? args[0] : "pilot";
         int w = 128, h = 64;
         for (int i = 1; i < args.length; i++) {

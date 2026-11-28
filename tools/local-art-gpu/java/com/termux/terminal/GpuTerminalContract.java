@@ -59,6 +59,11 @@ public final class GpuTerminalContract {
     static final StringBuilder gateLog = new StringBuilder();
 
     public static void main(String[] args) throws Exception {
+        // Bare app_process has no zygote font preload; on HyperOS (Android 17) every Typeface use
+        // throws "not fully initialized" via a MIUI hook until the system font map is loaded.
+        java.lang.reflect.Method loadFonts = Typeface.class.getDeclaredMethod("loadPreinstalledSystemFontMap");
+        loadFonts.setAccessible(true);
+        loadFonts.invoke(null);
         int frameCount = 3;
         for (int i = 0; i < args.length; i++) {
             if ("--frames".equals(args[i])) frameCount = Integer.parseInt(args[++i]);
