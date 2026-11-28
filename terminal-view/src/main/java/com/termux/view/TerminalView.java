@@ -359,9 +359,8 @@ public final class TerminalView extends View {
             @Override
             public void publishFrame(TerminalModelFrame frame) {
                 if (!mSessionGate.isCurrent(sessionGeneration)) return;
-                boolean hadPending = mailbox.peek() != null;
-                mailbox.publish(frame);
-                if (!hadPending) mFrameInvalidationGate.request(TerminalView.this::invalidate);
+                boolean wasEmpty = mailbox.publishAndCheckWasEmpty(frame);
+                if (wasEmpty) mFrameInvalidationGate.request(TerminalView.this::invalidate);
             }
 
             @Override
@@ -1538,6 +1537,7 @@ public final class TerminalView extends View {
         if (mTerminalCursorBlinkerHandler != null && mTerminalCursorBlinkerRunnable != null) {
             if (TERMINAL_VIEW_KEY_LOGGING_ENABLED)
                 mClient.logVerbose(LOG_TAG, "Stopping cursor blinker");
+            mTerminalCursorBlinkerRunnable.mStopped = true;
             mTerminalCursorBlinkerHandler.removeCallbacks(mTerminalCursorBlinkerRunnable);
         }
     }
@@ -1548,6 +1548,7 @@ public final class TerminalView extends View {
 
         // Initialize with false so that initial blink state is visible after toggling
         boolean mCursorVisible = false;
+        volatile boolean mStopped = false;
 
         public TerminalCursorBlinkerRunnable(TerminalSession session, int blinkRate) {
             mBlinkRate = blinkRate;
@@ -1576,7 +1577,9 @@ public final class TerminalView extends View {
                 }
             } finally {
                 // Recall the Runnable after mBlinkRate milliseconds to toggle the blink state
-                mTerminalCursorBlinkerHandler.postDelayed(this, mBlinkRate);
+                if (!mStopped) {
+                    mTerminalCursorBlinkerHandler.postDelayed(this, mBlinkRate);
+                }
             }
         }
     }
@@ -1684,10 +1687,12 @@ public final class TerminalView extends View {
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
 
+        stopTerminalCursorBlinker();
+
         if (mTextSelectionCursorController != null) {
-            // Might solve the following exception
-            // android.view.WindowLeaked: Activity com.termux.app.TermuxActivity has leaked window android.widget.PopupWindow
-            stopTextSelectionMode();
+            // Bypass the 300ms gesture debounce on detach so PopupWindows are always
+            // dismissed before the window token is torn down.
+            mTextSelectionCursorController.hideForSessionChange();
 
             getViewTreeObserver().removeOnTouchModeChangeListener(mTextSelectionCursorController);
             mTextSelectionCursorController.onDetached();
