@@ -206,6 +206,12 @@ public final class AppShell {
                     return;
                 }
             }
+        } else {
+            try {
+                STDIN.close();
+            } catch (IOException ignored) {
+                // Child may have already closed stdin.
+            }
         }
 
         // wait for our process to finish, while we gobble away in the background
@@ -262,6 +268,7 @@ public final class AppShell {
 
         Logger.logDebug(LOG_TAG, "Send SIGKILL to \"" + mExecutionCommand.getCommandIdAndLabelLogString() + "\" AppShell");
 
+        boolean wasExecuting = mExecutionCommand.isExecuting();
         if (mExecutionCommand.setStateFailed(Errno.ERRNO_FAILED.getCode(), context.getString(R.string.error_sending_sigkill_to_process))) {
             if (processResult) {
                 mExecutionCommand.resultData.exitCode = 137; // SIGKILL
@@ -269,7 +276,7 @@ public final class AppShell {
             }
         }
 
-        if (mExecutionCommand.isExecuting()) {
+        if (wasExecuting) {
             kill();
         }
     }

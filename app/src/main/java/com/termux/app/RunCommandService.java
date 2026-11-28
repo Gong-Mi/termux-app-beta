@@ -241,6 +241,7 @@ public class RunCommandService extends Service {
 
     private int stopService() {
         runStopForeground();
+        stopSelf();
         return Service.START_NOT_STICKY;
     }
 

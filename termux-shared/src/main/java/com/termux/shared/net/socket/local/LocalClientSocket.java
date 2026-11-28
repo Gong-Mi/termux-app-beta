@@ -227,7 +227,8 @@ public class LocalClientSocket implements Closeable {
 
         OutputStreamWriter outputStreamWriter = getOutputStreamWriter();
 
-        try (BufferedWriter byteStreamWriter = new BufferedWriter(outputStreamWriter)) {
+        try {
+            BufferedWriter byteStreamWriter = new BufferedWriter(outputStreamWriter);
             byteStreamWriter.write(data);
             byteStreamWriter.flush();
         } catch (IOException e) {
@@ -274,7 +275,7 @@ public class LocalClientSocket implements Closeable {
             return null;
         }
 
-        JniResult result = LocalSocketManager.available(mLocalSocketRunConfig.getLogTitle() + " (client)", mLocalSocketRunConfig.getFD());
+        JniResult result = LocalSocketManager.available(mLocalSocketRunConfig.getLogTitle() + " (client)", mFD);
         if (result == null || result.retval != 0) {
             return LocalSocketErrno.ERRNO_CHECK_AVAILABLE_DATA_ON_CLIENT_SOCKET_FAILED.getError(
                 mLocalSocketRunConfig.getTitle(), JniResult.getErrorString(result));
@@ -453,6 +454,11 @@ public class LocalClientSocket implements Closeable {
             }
             return available.value;
         }
+
+        @Override
+        public void close() throws IOException {
+            LocalClientSocket.this.close();
+        }
     }
 
 
@@ -477,6 +483,11 @@ public class LocalClientSocket implements Closeable {
             if (error != null) {
                 throw new IOException(error.getErrorMarkdownString());
             }
+        }
+
+        @Override
+        public void close() throws IOException {
+            LocalClientSocket.this.close();
         }
     }
 
