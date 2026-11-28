@@ -51,4 +51,32 @@ public class ByteQueueTest extends TestCase {
 		assertEquals(0, q.read(new byte[128], false));
 	}
 
+	public void testCloseWakesAllBlockedProducers() throws Exception {
+		final ByteQueue q = new ByteQueue(4);
+		assertTrue(q.write(new byte[]{1, 2, 3, 4}, 0, 4));
+
+		final boolean[] results = new boolean[]{true, true};
+		final java.util.concurrent.CountDownLatch started = new java.util.concurrent.CountDownLatch(2);
+		Thread p1 = new Thread(() -> {
+			started.countDown();
+			results[0] = q.write(new byte[]{5}, 0, 1);
+		});
+		Thread p2 = new Thread(() -> {
+			started.countDown();
+			results[1] = q.write(new byte[]{6}, 0, 1);
+		});
+		p1.start();
+		p2.start();
+		assertTrue(started.await(2, java.util.concurrent.TimeUnit.SECONDS));
+		Thread.sleep(50);
+
+		q.close();
+		p1.join(2000);
+		p2.join(2000);
+		assertFalse("Producer 1 stayed blocked after close()", p1.isAlive());
+		assertFalse("Producer 2 stayed blocked after close()", p2.isAlive());
+		assertFalse(results[0]);
+		assertFalse(results[1]);
+	}
+
 }

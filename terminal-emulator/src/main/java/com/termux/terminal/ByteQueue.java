@@ -1,6 +1,6 @@
 package com.termux.terminal;
 
-/** A circular byte buffer allowing one producer and one consumer thread. */
+/** A circular byte buffer allowing multiple producers and a consumer thread. */
 final class ByteQueue {
 
     private final byte[] mBuffer;
@@ -14,7 +14,7 @@ final class ByteQueue {
 
     public synchronized void close() {
         mOpen = false;
-        notify();
+        notifyAll();
     }
 
     public synchronized boolean hasData() {
@@ -58,7 +58,7 @@ final class ByteQueue {
             offset += bytesToCopy;
             totalRead += bytesToCopy;
         }
-        if (wasFull) notify();
+        if (wasFull) notifyAll();
         return totalRead;
     }
 
@@ -111,7 +111,7 @@ final class ByteQueue {
                     bytesToWriteBeforeWaiting -= bytesToCopy;
                     mStoredBytes += bytesToCopy;
                 }
-                if (wasEmpty) notify();
+                if (wasEmpty) notifyAll();
             }
         }
         return true;

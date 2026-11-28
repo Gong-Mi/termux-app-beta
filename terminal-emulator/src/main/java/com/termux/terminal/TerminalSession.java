@@ -56,10 +56,10 @@ public final class TerminalSession extends TerminalOutput {
     private final byte[] mUtf8InputBuffer = new byte[5];
 
     /** Callback which gets notified when a session finishes or changes title. */
-    TerminalSessionClient mClient;
+    volatile TerminalSessionClient mClient;
 
     /** Callback passed to the emulator; posts callbacks to {@link #mClient} on the main thread. */
-    private TerminalSessionClient mEmulatorClient;
+    private volatile TerminalSessionClient mEmulatorClient;
 
     /** Sink that will receive immutable model frames once the parser worker is wired in. */
     private TerminalFrameSink mFrameSink;
@@ -71,7 +71,7 @@ public final class TerminalSession extends TerminalOutput {
     private volatile TerminalModelFrame mLatestFrame;
 
     /** The pid of the shell process. 0 if not started and -1 if finished running. */
-    int mShellPid;
+    volatile int mShellPid;
 
     /** The exit status of the shell process. Only valid if ${@link #mShellPid} is -1. */
     int mShellExitStatus;
@@ -137,11 +137,15 @@ public final class TerminalSession extends TerminalOutput {
      */
     public void updateTerminalSessionClient(TerminalSessionClient client) {
         mClient = client;
-        mEmulatorClient = wrapClient(client);
+        TerminalSessionClient wrapped = wrapClient(client);
+        mEmulatorClient = wrapped;
 
-        if (mParserWorker != null) mParserWorker.setClient(mEmulatorClient);
-        if (mEmulator != null)
-            mEmulator.updateTerminalSessionClient(mEmulatorClient);
+        if (mParserWorker != null) mParserWorker.setClient(wrapped);
+        if (mEmulator != null) {
+            synchronized (mEmulator) {
+                mEmulator.updateTerminalSessionClient(wrapped);
+            }
+        }
     }
 
     /**
@@ -373,6 +377,7 @@ public final class TerminalSession extends TerminalOutput {
                 } catch (IOException e) {
                     // Ignore.
                 } finally {
+                    mTerminalToProcessIOQueue.close();
                     synchronized (mPtyStreamLock) {
                         if (mTerminalOutputStream == termOut) mTerminalOutputStream = null;
                     }
@@ -621,27 +626,41 @@ public final class TerminalSession extends TerminalOutput {
     /** @return active transcript rows. */
     public int getActiveTranscriptRows() {
         TerminalModelFrame frame = mLatestFrame;
-        return frame != null ? frame.activeTranscriptRows : (mEmulator != null ? mEmulator.getScreen().getActiveTranscriptRows() : 0);
+        if (frame != null) return frame.activeTranscriptRows;
+        if (mEmulator == null) return 0;
+        synchronized (mEmulator) {
+            return mEmulator.getScreen().getActiveTranscriptRows();
+        }
     }
 
     /** @return cursor-keys application mode, or false if unavailable. */
     public boolean isCursorKeysApplicationMode() {
         TerminalModelFrame frame = mLatestFrame;
-        return frame != null ? frame.cursorKeysApplicationMode : (mEmulator != null && mEmulator.isCursorKeysApplicationMode());
+        if (frame != null) return frame.cursorKeysApplicationMode;
+        if (mEmulator == null) return false;
+        synchronized (mEmulator) {
+            return mEmulator.isCursorKeysApplicationMode();
+        }
     }
 
     /** @return keypad application mode, or false if unavailable. */
     public boolean isKeypadApplicationMode() {
         TerminalModelFrame frame = mLatestFrame;
-        return frame != null ? frame.keypadApplicationMode : (mEmulator != null && mEmulator.isKeypadApplicationMode());
+        if (frame != null) return frame.keypadApplicationMode;
+        if (mEmulator == null) return false;
+        synchronized (mEmulator) {
+            return mEmulator.isKeypadApplicationMode();
+        }
     }
 
     /** @return a copy of the current color palette, or null if unavailable. */
     public int[] getCurrentColors() {
         TerminalModelFrame frame = mLatestFrame;
         if (frame != null) return frame.copyPalette();
-        if (mEmulator != null) return Arrays.copyOf(mEmulator.mColors.mCurrentColors, mEmulator.mColors.mCurrentColors.length);
-        return null;
+        if (mEmulator == null) return null;
+        synchronized (mEmulator) {
+            return Arrays.copyOf(mEmulator.mColors.mCurrentColors, mEmulator.mColors.mCurrentColors.length);
+        }
     }
 
     /** @return the word at the given column/row, or null if unavailable. */
@@ -706,7 +725,7 @@ public final class TerminalSession extends TerminalOutput {
 
     /** Notify the {@link #mClient} that the screen has changed. */
     protected void notifyScreenUpdate() {
-        mClient.onTextChanged(this);
+        mEmulatorClient.onTextChanged(this);
     }
 
     /** Reset state for terminal emulator state. */
@@ -714,7 +733,9 @@ public final class TerminalSession extends TerminalOutput {
         if (mParserWorker != null) {
             mParserWorker.requestReset();
         } else if (mEmulator != null) {
-            mEmulator.reset();
+            synchronized (mEmulator) {
+                mEmulator.reset();
+            }
             notifyScreenUpdate();
         }
     }
@@ -805,7 +826,7 @@ public final class TerminalSession extends TerminalOutput {
 
     @Override
     public void titleChanged(String oldTitle, String newTitle) {
-        mClient.onTitleChanged(this);
+        mEmulatorClient.onTitleChanged(this);
     }
 
     public synchronized boolean isRunning() {
@@ -819,22 +840,22 @@ public final class TerminalSession extends TerminalOutput {
 
     @Override
     public void onCopyTextToClipboard(String text) {
-        mClient.onCopyTextToClipboard(this, text);
+        mEmulatorClient.onCopyTextToClipboard(this, text);
     }
 
     @Override
     public void onPasteTextFromClipboard() {
-        mClient.onPasteTextFromClipboard(this);
+        mEmulatorClient.onPasteTextFromClipboard(this);
     }
 
     @Override
     public void onBell() {
-        mClient.onBell(this);
+        mEmulatorClient.onBell(this);
     }
 
     @Override
     public void onColorsChanged() {
-        mClient.onColorsChanged(this);
+        mEmulatorClient.onColorsChanged(this);
     }
 
     public synchronized int getPid() {

@@ -31,12 +31,21 @@ public final class TerminalRenderMailbox<T extends FrameRevision> {
      * The published counter is always incremented for the new frame.</p>
      */
     public void publish(T frame) {
+        publishAndCheckWasEmpty(frame);
+    }
+
+    /**
+     * Atomically places {@code frame} in the slot and returns whether the slot
+     * was empty immediately before this publish.
+     */
+    boolean publishAndCheckWasEmpty(T frame) {
         if (frame == null) throw new IllegalArgumentException("frame is null");
         T previous = mSlot.getAndSet(frame);
         if (previous != null) {
             mMetrics.drop();
         }
         mMetrics.publish(frame.getScreenRevision());
+        return previous == null;
     }
 
     /**

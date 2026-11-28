@@ -1,9 +1,11 @@
 package com.termux.view;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
 
 import com.termux.terminal.TerminalEmulator;
 import com.termux.terminal.TerminalOutput;
@@ -113,5 +115,16 @@ public class TerminalRenderMailboxTest {
 
         assertEquals(2, metrics.getPublishedFrameCount());
         assertEquals(2, metrics.getCoalescedRevisionCount());
+    }
+
+    @Test
+    public void publishAndCheckWasEmptyReportsAtomicSlotState() {
+        TerminalEmulator emulator = emulator();
+        TerminalRenderMailbox<TerminalRenderFrame> mailbox = new TerminalRenderMailbox<>(new RenderFrameMetrics());
+
+        assertTrue(mailbox.publishAndCheckWasEmpty(frame(emulator, 1L)));
+        assertFalse(mailbox.publishAndCheckWasEmpty(frame(emulator, 2L)));
+        assertNotNull(mailbox.acquireLatest());
+        assertTrue(mailbox.publishAndCheckWasEmpty(frame(emulator, 3L)));
     }
 }
