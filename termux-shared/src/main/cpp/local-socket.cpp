@@ -387,7 +387,9 @@ Java_com_termux_shared_net_socket_local_LocalSocketManager_readNative(JNIEnv *en
         }
 
         // Read data from socket
-        int ret = read(fd, current, bytes);
+        // Request only the remaining bytes: `current` has already advanced by `bytesRead`,
+        // so asking for `bytes` again after a short read would write past the array end.
+        int ret = read(fd, current, bytes - bytesRead);
         if (ret == -1) {
             int errnoBackup = errno;
             env->ReleaseByteArrayElements(dataArray, data, 0);
