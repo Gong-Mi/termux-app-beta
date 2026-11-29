@@ -629,6 +629,7 @@ public final class ExtraKeysView extends GridLayout {
     }
 
     public void dismissPopup() {
+        if (mPopupWindow == null) return;
         mPopupWindow.setContentView(null);
         mPopupWindow.dismiss();
         mPopupWindow = null;

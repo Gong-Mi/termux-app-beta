@@ -22,6 +22,13 @@ android {
         sourceCompatibility JavaVersion.VERSION_1_8
         targetCompatibility JavaVersion.VERSION_1_8
     }
+
+    testOptions {
+        unitTests {
+            // dynamic feature 的 local-test APK 是 split，Robolectric 只接受 base APK；走 legacy 资源模式
+            includeAndroidResources = false
+        }
+    }
 }
 
 dependencies {
@@ -34,4 +41,5 @@ dependencies {
     implementation "com.google.android.material:material:1.4.0"
     implementation "com.google.guava:guava:24.1-jre"
     testImplementation "junit:junit:4.13.2"
+    testImplementation "org.robolectric:robolectric:4.16"
 }
