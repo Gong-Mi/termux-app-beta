@@ -62,8 +62,10 @@ public class LocalServerSocket implements Closeable {
 
         // On Linux, sun_path is 108 bytes (UNIX_PATH_MAX) in size, so do an early check here to
         // prevent useless parent directory creation since createServerSocket() call will fail since
-        // there is a native check as well.
-        if (path.getBytes(StandardCharsets.UTF_8).length > 108) {
+        // there is a native check as well. The native check rejects >= 108, so the early check must
+        // use the same boundary (audit L4-06: Java passed exactly 108, deferring rejection to the
+        // native layer after mkdir side effects).
+        if (path.getBytes(StandardCharsets.UTF_8).length >= 108) {
             return LocalSocketErrno.ERRNO_SERVER_SOCKET_PATH_TOO_LONG.getError(mLocalSocketRunConfig.getTitle(), path);
         }
 
