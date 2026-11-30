@@ -211,7 +211,8 @@ public class StreamGobbler extends Thread {
                         try {
                             this.wait(128);
                         } catch (InterruptedException e) {
-                            // no action
+                            Thread.currentThread().interrupt();
+                            break;
                         }
                     }
                 }
@@ -277,7 +278,8 @@ public class StreamGobbler extends Thread {
                 try {
                     this.wait(32);
                 } catch (InterruptedException e) {
-                    // no action
+                    Thread.currentThread().interrupt();
+                    break;
                 }
             }
         }
