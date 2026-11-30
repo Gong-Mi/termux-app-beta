@@ -33,12 +33,16 @@ public class CrashHandler implements Thread.UncaughtExceptionHandler {
     }
 
     public void uncaughtException(@NonNull Thread thread, @NonNull Throwable throwable) {
-        Logger.logInfo(LOG_TAG, "uncaughtException() for " + thread +  ": " + throwable.getMessage());
-        logCrash(thread, throwable);
-
-        // Don't stop the app if not on the main thread
-        if (mIsDefaultHandler)
-            mDefaultUEH.uncaughtException(thread, throwable);
+        try {
+            Logger.logInfo(LOG_TAG, "uncaughtException() for " + thread +  ": " + throwable.getMessage());
+            logCrash(thread, throwable);
+        } catch (RuntimeException e) {
+            Logger.logError(LOG_TAG, "Failed to handle uncaught exception: " + e.getMessage());
+        } finally {
+            // Don't stop the app if not on the main thread
+            if (mIsDefaultHandler)
+                mDefaultUEH.uncaughtException(thread, throwable);
+        }
     }
 
     /**
@@ -75,14 +79,22 @@ public class CrashHandler implements Thread.UncaughtExceptionHandler {
     public static void logCrash(@NonNull Context context,
                                 @NonNull CrashHandlerClient crashHandlerClient,
                                 @NonNull Thread thread,  @NonNull Throwable throwable) {
-        Logger.logInfo(LOG_TAG, "logCrash() for " + thread +  ": " + throwable.getMessage());
-        new CrashHandler(context, crashHandlerClient, false).logCrash(thread, throwable);
+        try {
+            Logger.logInfo(LOG_TAG, "logCrash() for " + thread +  ": " + throwable.getMessage());
+            new CrashHandler(context, crashHandlerClient, false).logCrash(thread, throwable);
+        } catch (RuntimeException e) {
+            Logger.logError(LOG_TAG, "Failed to log crash: " + e.getMessage());
+        }
     }
 
     public void logCrash(@NonNull Thread thread, @NonNull Throwable throwable) {
-        if (!mCrashHandlerClient.onPreLogCrash(mContext, thread, throwable)) {
-            logCrashToFile(mContext, mCrashHandlerClient, thread, throwable);
-            mCrashHandlerClient.onPostLogCrash(mContext, thread, throwable);
+        try {
+            if (!mCrashHandlerClient.onPreLogCrash(mContext, thread, throwable)) {
+                logCrashToFile(mContext, mCrashHandlerClient, thread, throwable);
+                mCrashHandlerClient.onPostLogCrash(mContext, thread, throwable);
+            }
+        } catch (RuntimeException e) {
+            Logger.logError(LOG_TAG, "Failed to log crash: " + e.getMessage());
         }
     }
 
