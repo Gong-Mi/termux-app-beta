@@ -152,6 +152,25 @@ public class LocalSocketManager {
     }
 
     /**
+     * Shuts down the socket to wake any thread blocked in accept() on it.
+     *
+     * @param serverTitle The server title used for logging and errors.
+     * @param fd The socket fd.
+     * @return Returns the {@link JniResult}. If the shutdown was successful, then
+     * {@link JniResult#retval} will be 0.
+     */
+    @Nullable
+    public static JniResult shutdownSocket(@NonNull String serverTitle, int fd) {
+        try {
+            return shutdownSocketNative(serverTitle, fd);
+        } catch (Throwable t) {
+            String message = "Exception in shutdownSocketNative()";
+            Logger.logStackTraceWithMessage(LOG_TAG, message, t);
+            return new JniResult(message, t);
+        }
+    }
+
+    /**
      * Accepts a connection on the supplied server socket fd.
      *
      * @param serverTitle The server title used for logging and errors.
@@ -432,6 +451,8 @@ public class LocalSocketManager {
     @Nullable private static native JniResult createServerSocketNative(@NonNull String serverTitle, @NonNull byte[] path, int backlog);
 
     @Nullable private static native JniResult closeSocketNative(@NonNull String serverTitle, int fd);
+
+    @Nullable private static native JniResult shutdownSocketNative(@NonNull String serverTitle, int fd);
 
     @Nullable private static native JniResult acceptNative(@NonNull String serverTitle, int fd);
 

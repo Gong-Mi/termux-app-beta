@@ -341,11 +341,37 @@ Java_com_termux_shared_net_socket_local_LocalSocketManager_acceptNative(JNIEnv *
     // Accept client socket
     int clientFd = accept(fd, nullptr, nullptr);
     if (clientFd == -1) {
-        return getJniResult(env, logTitle, -1, errno, "acceptNative(): Failed to accept client on fd " + to_string(fd));
+        int errnoBackup = errno;
+        // EINVAL is how a listening socket reports shutdown(SHUT_RDWR) on Linux: accept
+        // wakes up with EINVAL and stays EINVAL while the socket is shut down. Returning
+        // the errno lets the Java layer treat it as "server stopped" instead of an error.
+        return getJniResult(env, logTitle, -1, errnoBackup, "acceptNative(): Failed to accept client on fd " + to_string(fd));
     }
 
     // Return success and client socket fd in JniResult.intData field
     return getJniResult(env, logTitle, clientFd);
+}
+
+extern "C"
+JNIEXPORT jobject JNICALL
+Java_com_termux_shared_net_socket_local_LocalSocketManager_shutdownSocketNative(JNIEnv *env, jclass clazz,
+                                                                                 jstring logTitle, jint fd) {
+    if (fd < 0) {
+        return getJniResult(env, logTitle, -1, "shutdownSocketNative(): Invalid fd \"" + to_string(fd) + "\" passed");
+    }
+
+    // Wake any thread blocked in accept() on this listening socket. Unlike close(),
+    // shutdown(SHUT_RDWR) is a documented wake-up for blocking accept on Linux
+    // (verified on this device: close leaves accept blocked; shutdown returns EINVAL
+    // to the blocked thread). Failing on an already-stopped socket is not an error.
+    if (shutdown(fd, SHUT_RDWR) == -1 && errno != ENOTCONN && errno != EINVAL) {
+        int errnoBackup = errno;
+        return getJniResult(env, logTitle, -1, errnoBackup,
+                            "shutdownSocketNative(): Failed to shutdown socket fd " + to_string(fd));
+    }
+
+    // Return success
+    return getJniResult(env, logTitle);
 }
 
 extern "C"
