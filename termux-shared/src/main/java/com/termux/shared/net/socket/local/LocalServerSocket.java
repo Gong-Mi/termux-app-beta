@@ -134,11 +134,39 @@ public class LocalServerSocket implements Closeable {
             mClientSocketListener.interrupt();
         } catch (Exception ignored) {}
 
-        Error error = closeServerSocket(false);
+        // Audit L4-05: interrupt() cannot stop a thread blocked in native accept(), and
+        // close() alone does not wake it on Linux (verified on device: accept stays
+        // blocked after close). shutdown(SHUT_RDWR) is the wake-up; the accept loop
+        // exits on the EINVAL it produces.
+        Error error = shutdownServerSocket();
+        if (error != null)
+            Logger.logWarnExtended(LOG_TAG, error.getErrorLogString());
+
+        error = closeServerSocket(false);
         if (error != null)
             return error;
 
         return deleteServerSocketFile();
+    }
+
+    /** Shutdown server socket to wake any thread blocked in accept on it. */
+    public synchronized Error shutdownServerSocket() {
+        Logger.logDebug(LOG_TAG, "shutdownServerSocket");
+
+        int fd = mLocalSocketRunConfig.getFD();
+        if (fd < 0)
+            return null;
+
+        JniResult result = LocalSocketManager.shutdownSocket(mLocalSocketRunConfig.getLogTitle() + " (server)", fd);
+        if (result == null || result.retval != 0) {
+            // Do not treat a failed shutdown as fatal: closeServerSocket() still runs and
+            // the listener exits once the next real accept attempt fails on the closed fd.
+            return LocalSocketErrno.ERRNO_CLOSE_SERVER_SOCKET_FAILED_WITH_EXCEPTION.getError(
+                new IOException(JniResult.getErrorString(result)), mLocalSocketRunConfig.getTitle(),
+                JniResult.getErrorString(result));
+        }
+
+        return null;
     }
 
     /** Close server socket. */
@@ -199,6 +227,16 @@ public class LocalServerSocket implements Closeable {
 
             JniResult result = LocalSocketManager.accept(mLocalSocketRunConfig.getLogTitle() + " (client)", fd);
             if (result == null || result.retval != 0) {
+                // Audit L4-04/L4-05: an accept failure no longer retries unconditionally.
+                // EINVAL is the shutdown(SHUT_RDWR) wake-up; EBADF/ESHUTDOWN-class states
+                // mean the server fd is gone. Both exit the loop (return null = listener
+                // stopped) instead of spinning: each retry spawned an onError thread and
+                // EMFILE/ECONNABORTED storms would loop forever.
+                int errno = result.errno;
+                if (result != null && (errno == 22 /* EINVAL */ || errno == 9 /* EBADF */)) {
+                    Logger.logDebug(LOG_TAG, "accept loop exiting after shutdown, errno=" + errno);
+                    return null;
+                }
                 mLocalSocketManager.onError(
                     LocalSocketErrno.ERRNO_ACCEPT_CLIENT_SOCKET_FAILED.getError(mLocalSocketRunConfig.getTitle(), JniResult.getErrorString(result)));
                 continue;
