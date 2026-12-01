@@ -94,6 +94,8 @@ public final class TerminalView extends View {
     private Handler mTerminalCursorBlinkerHandler;
     private TerminalCursorBlinkerRunnable mTerminalCursorBlinkerRunnable;
     private int mTerminalCursorBlinkerRate;
+    /** 视图拆卸导致光标闪烁被停掉；重新挂上窗口后需要恢复。 */
+    private boolean mCursorBlinkerSuspendedByDetach;
     private boolean mCursorInvisibleIgnoreOnce;
     public static final int TERMINAL_CURSOR_BLINK_RATE_MIN = 100;
     public static final int TERMINAL_CURSOR_BLINK_RATE_MAX = 2000;
@@ -380,6 +382,15 @@ public final class TerminalView extends View {
 
         // Wait with enabling the scrollbar until we have a terminal to get scroll position from.
         setVerticalScrollBarEnabled(true);
+
+        // 挂起的光标闪烁在会话就绪且 frame sink/尺寸初始化完成后再恢复：attach 先于 session 到达
+        // （如 ViewPager 翻页）时，onAttachedToWindow() 无法重启，由这里补上。两处入口幂等，谁先到都能恢复。
+        // isAttachedToWindow() 依赖 ViewRootImpl 派发（反射直调 onAttachedToWindow 不会置位，
+        // Robolectric 无 ViewRootImpl），故用窗口令牌判断：进入窗口层级即视为已挂载。
+        if (mCursorBlinkerSuspendedByDetach && session != null && getWindowToken() != null) {
+            mCursorBlinkerSuspendedByDetach = false;
+            setTerminalCursorBlinkerState(true, true);
+        }
 
         return true;
     }
@@ -1500,6 +1511,9 @@ public final class TerminalView extends View {
      *                                 starting the cursor blinker.
      */
     public synchronized void setTerminalCursorBlinkerState(boolean start, boolean startOnlyIfCursorEnabled) {
+        // 外部显式要求停掉闪烁时，同时清掉因 detach 留下的挂起标记，避免下次 attach 错误复活。
+        if (!start) mCursorBlinkerSuspendedByDetach = false;
+
         // Stop any existing cursor blinker callbacks
         stopTerminalCursorBlinker();
 
@@ -1524,6 +1538,7 @@ public final class TerminalView extends View {
                 mClient.logVerbose(LOG_TAG, "Starting cursor blinker with the blink rate " + mTerminalCursorBlinkerRate);
             if (mTerminalCursorBlinkerHandler == null)
                 mTerminalCursorBlinkerHandler = new Handler(Looper.getMainLooper());
+            mCursorBlinkerSuspendedByDetach = false;
             mTerminalCursorBlinkerRunnable = new TerminalCursorBlinkerRunnable(mTermSession, mTerminalCursorBlinkerRate);
             mTermSession.setCursorBlinkingEnabled(true);
             mTerminalCursorBlinkerRunnable.run();
@@ -1539,6 +1554,10 @@ public final class TerminalView extends View {
                 mClient.logVerbose(LOG_TAG, "Stopping cursor blinker");
             mTerminalCursorBlinkerRunnable.mStopped = true;
             mTerminalCursorBlinkerHandler.removeCallbacks(mTerminalCursorBlinkerRunnable);
+            // 与 setTerminalCursorBlinkerState(true, …) 的置位对称：停掉就告诉会话不再闪烁，
+            // 否则重新挂上窗口时游标会停在上一次闪烁的相位上。
+            if (mTermSession != null)
+                mTermSession.setCursorBlinkingEnabled(false);
         }
     }
 
@@ -1681,12 +1700,22 @@ public final class TerminalView extends View {
         if (mTextSelectionCursorController != null) {
             getViewTreeObserver().addOnTouchModeChangeListener(mTextSelectionCursorController);
         }
+
+        // 拆卸时停掉的光标闪烁在重新挂上窗口后恢复；会话还没就绪就保持挂起，
+        // 等 attachSession() 时再拉起来。
+        if (mCursorBlinkerSuspendedByDetach && mTermSession != null) {
+            mCursorBlinkerSuspendedByDetach = false;
+            setTerminalCursorBlinkerState(true, true);
+        }
     }
 
     @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
 
+        if (mTerminalCursorBlinkerRunnable != null && !mTerminalCursorBlinkerRunnable.mStopped) {
+            mCursorBlinkerSuspendedByDetach = true;
+        }
         stopTerminalCursorBlinker();
 
         if (mTextSelectionCursorController != null) {
