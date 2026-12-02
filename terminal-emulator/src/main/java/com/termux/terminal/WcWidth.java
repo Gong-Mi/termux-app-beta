@@ -556,10 +556,36 @@ public final class WcWidth {
         Arrays.fill(BMP_WIDTH, 0x007F, 0x00A0, (byte) 0);          // C1 controls
     }
 
+    /**
+     * Supplementary Multilingual Plane widths (U+10000..U+1FFFF), cached so the
+     * emoji/symbol ranges do not pay an interval-table binary search per lookup.
+     * BMP coverage stays in {@link #BMP_WIDTH}; planes above SMP still use the
+     * interval tables.
+     */
+    private static final int SMP_START = 0x10000;
+    private static final int SMP_END = 0x1FFFF;
+    private static final byte[] SMP_WIDTH = new byte[SMP_END - SMP_START + 1];
+    static {
+        Arrays.fill(SMP_WIDTH, (byte) 1);
+        for (int[] range : WIDE_EASTASIAN) {
+            int start = Math.max(range[0], SMP_START);
+            int end = Math.min(range[1], SMP_END);
+            if (start <= end) Arrays.fill(SMP_WIDTH, start - SMP_START, end - SMP_START + 1, (byte) 2);
+        }
+        for (int[] range : ZERO_WIDTH) {
+            int start = Math.max(range[0], SMP_START);
+            int end = Math.min(range[1], SMP_END);
+            if (start <= end) Arrays.fill(SMP_WIDTH, start - SMP_START, end - SMP_START + 1, (byte) 0);
+        }
+    }
+
     /** Return the terminal display width of a code point: 0, 1 || 2. */
     public static int width(int ucs) {
         if (ucs >= 0 && ucs < 65536) {
             return BMP_WIDTH[ucs];
+        }
+        if (ucs >= SMP_START && ucs <= SMP_END) {
+            return SMP_WIDTH[ucs - SMP_START];
         }
 
         if (ucs == 0 ||

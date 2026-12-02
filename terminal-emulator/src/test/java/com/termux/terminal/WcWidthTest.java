@@ -86,4 +86,29 @@ public class WcWidthTest extends TestCase {
 		assertWidthIs(2, 0x1F643); // UPSIDE-DOWN FACE (Unicode 8).
 	}
 
+	/**
+	 * The SMP fast table must agree with the interval tables for every
+	 * supplementary-plane code point in U+10000..U+1FFFF.
+	 */
+	public void testSmpWidthTableMatchesIntervalTables() throws Exception {
+		java.lang.reflect.Field zeroField = WcWidth.class.getDeclaredField("ZERO_WIDTH");
+		zeroField.setAccessible(true);
+		int[][] zero = (int[][]) zeroField.get(null);
+		java.lang.reflect.Field wideField = WcWidth.class.getDeclaredField("WIDE_EASTASIAN");
+		wideField.setAccessible(true);
+		int[][] wide = (int[][]) wideField.get(null);
+		for (int cp = 0x10000; cp <= 0x1FFFF; cp++) {
+			int expected = 1;
+			for (int[] range : zero) {
+				if (cp >= range[0] && cp <= range[1]) { expected = 0; break; }
+			}
+			if (expected != 0) {
+				for (int[] range : wide) {
+					if (cp >= range[0] && cp <= range[1]) { expected = 2; break; }
+				}
+			}
+			assertEquals("U+" + Integer.toHexString(cp), expected, WcWidth.width(cp));
+		}
+	}
+
 }
