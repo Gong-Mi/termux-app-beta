@@ -16,6 +16,10 @@ final class TerminalFrameDiagnostics {
         sEnabled = enabled;
     }
 
+    static boolean isEnabled() {
+        return sEnabled;
+    }
+
     static void logIfEnabled(TerminalSession session, RenderFrameMetrics metrics, TerminalRenderFrame frame,
                              TerminalRenderStepMetrics.Snapshot renderSteps) {
         if (!sEnabled) return;

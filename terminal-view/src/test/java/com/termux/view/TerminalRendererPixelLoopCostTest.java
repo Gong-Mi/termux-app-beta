@@ -1,6 +1,7 @@
 package com.termux.view;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 import android.graphics.Canvas;
 import android.graphics.Paint;
@@ -16,26 +17,20 @@ import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Proves the structural cost claims behind the pixel-loop device attribution
- * (RenderThread ~80%, main thread ~49% under a per-cell truecolor flood):
+ * Verifies the structural cost reductions in {@link TerminalRenderer}:
  *
  * <ol>
- *   <li>Run coalescing exists but is style-keyed: when every cell carries its own
- *       truecolor SGR pair (the pixel-loop producer's format), one row of N cells
- *       produces N text runs and N background rects — 2 Canvas ops per cell.</li>
- *   <li>The same renderer coalesces a uniform-style row into a single text run and
- *       a single background rect, so the degeneracy is caused by per-cell styles,
- *       not by a missing batching mechanism.</li>
- *   <li>Every run performs the full Paint state setup (setColor for background and
- *       foreground plus setFakeBoldText/setUnderlineText/setTextSkewX/
- *       setStrikeThruText), unconditionally, even when the flags are false.</li>
+ *   <li>Half-block / full-block runs ({@code ▀}, {@code ▄}, {@code █}) without cursor or text
+ *       decorations bypass {@code Canvas.drawTextRun} and render as pure cell rectangles using
+ *       the dedicated background paint, avoiding Minikin shaping and glyph-atlas lookups.</li>
+ *   <li>Uniform-style block rows coalesce to one upper+lower rect pair per row.</li>
+ *   <li>Regular text runs cache {@link Paint} style state so unchanged flags (bold, underline,
+ *       italic, strike-through) are not rewritten via JNI on every run, and background rects
+ *       use a separate paint so {@code mTextPaint.setColor} is only called for foregrounds.</li>
+ *   <li>Space-only runs without underline/strikethrough skip {@code Canvas.drawTextRun}.</li>
+ *   <li>Printable ASCII skips {@code WcWidth.width} in the per-cell loop, and per-run
+ *       {@code System.nanoTime()} timing stays off when diagnostics are disabled.</li>
  * </ol>
- *
- * <p>What this test cannot prove: how expensive one Canvas op is (Skia is stubbed
- * on the JVM) and glyph-measure caching (Android's Paint.measureText returns 0 in
- * unit tests, so the production BMP cache never reports a hit here). Those need an
- * emulator/device measurement. The op/state counts below are the part that is
- * deterministic and JVM-checkable.</p>
  */
 public class TerminalRendererPixelLoopCostTest {
 
@@ -151,6 +146,22 @@ public class TerminalRendererPixelLoopCostTest {
         return sb.toString();
     }
 
+    /** Per-cell truecolor ASCII letters to exercise the regular text-run path. */
+    private static String perCellAsciiFrame() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("\u001b[?25l");
+        for (int row = 0; row < ROWS; row++) {
+            for (int col = 0; col < COLUMNS; col++) {
+                int idx = row * COLUMNS + col;
+                sb.append("\u001b[38;2;").append(idx).append(';').append(idx + 1).append(';').append(idx + 2).append('m');
+                sb.append("\u001b[48;2;").append(255 - idx).append(';').append(200 - idx).append(';').append(100 + idx).append('m');
+                sb.append((char) ('A' + (idx % 26)));
+            }
+            if (row < ROWS - 1) sb.append("\r\n");
+        }
+        return sb.toString();
+    }
+
     private static TerminalRenderFrame frameFor(String text) {
         TerminalEmulator emulator = emulator();
         byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
@@ -159,7 +170,7 @@ public class TerminalRendererPixelLoopCostTest {
     }
 
     @Test
-    public void perCellTruecolorDefeatsRunBatching() {
+    public void perCellTruecolorHalfBlockUsesPureRects() {
         TerminalRenderer renderer = new TerminalRenderer(21, Typeface.MONOSPACE);
         CountingCanvas canvas = new CountingCanvas();
 
@@ -168,15 +179,17 @@ public class TerminalRendererPixelLoopCostTest {
 
         assertEquals("visited rows", ROWS, metrics.visitedRows);
         assertEquals("visited cells", CELLS, metrics.visitedCells);
-        assertEquals("wcwidth lookups are per cell", CELLS, metrics.wcWidthCalls);
-        assertEquals("one text run per cell: style-keyed batching degenerates", CELLS, metrics.drawTextRunCalls);
-        assertEquals("one background rect per cell", CELLS, metrics.drawRectCalls);
-        assertEquals("canvas saw one text run per cell", CELLS, canvas.textRuns);
-        assertEquals("canvas saw one rect per cell", CELLS, canvas.rects);
+        assertEquals("half-block cells bypass drawTextRun", 0, metrics.drawTextRunCalls);
+        assertEquals("two half-rects per cell (bg lower + fg upper)", 2 * CELLS, metrics.drawRectCalls);
+        assertEquals("canvas saw zero text runs", 0, canvas.textRuns);
+        assertEquals("canvas saw two rects per cell", 2 * CELLS, canvas.rects);
+        assertEquals("timing disabled by default", 0L, metrics.paintSetupNanos);
+        assertEquals("timing disabled by default", 0L, metrics.drawRectNanos);
+        assertEquals("timing disabled by default", 0L, metrics.drawTextNanos);
     }
 
     @Test
-    public void uniformStyleCoalescesToOneRunPerRow() {
+    public void uniformStyleHalfBlockCoalescesToTwoRectsPerRow() {
         TerminalRenderer renderer = new TerminalRenderer(21, Typeface.MONOSPACE);
         CountingCanvas canvas = new CountingCanvas();
 
@@ -184,14 +197,14 @@ public class TerminalRendererPixelLoopCostTest {
         TerminalRenderStepMetrics.Snapshot metrics = renderer.getAndResetRenderStepDelta();
 
         assertEquals("visited cells", CELLS, metrics.visitedCells);
-        assertEquals("one text run per row when the style is uniform", ROWS, metrics.drawTextRunCalls);
-        assertEquals("one background rect per row when the style is uniform", ROWS, metrics.drawRectCalls);
-        assertEquals(ROWS, canvas.textRuns);
-        assertEquals(ROWS, canvas.rects);
+        assertEquals("uniform half-block row bypasses drawTextRun", 0, metrics.drawTextRunCalls);
+        assertEquals("one lower+upper rect pair per row", 2 * ROWS, metrics.drawRectCalls);
+        assertEquals(0, canvas.textRuns);
+        assertEquals(2 * ROWS, canvas.rects);
     }
 
     @Test
-    public void paintStateIsResetOnEveryRun() throws Exception {
+    public void paintStateIsCachedAcrossTextRunsAndAsciiSkipsWcWidth() throws Exception {
         TerminalRenderer renderer = new TerminalRenderer(21, Typeface.MONOSPACE);
         CountingPaint paint = new CountingPaint();
         Field field = TerminalRenderer.class.getDeclaredField("mTextPaint");
@@ -202,14 +215,33 @@ public class TerminalRendererPixelLoopCostTest {
             Assume.assumeNoException("JVM refuses final-field injection", e);
         }
 
-        renderer.render(frameFor(pixelLoopFrame()), new CountingCanvas());
+        CountingCanvas canvas = new CountingCanvas();
+        renderer.render(frameFor(perCellAsciiFrame()), canvas);
+        TerminalRenderStepMetrics.Snapshot metrics = renderer.getAndResetRenderStepDelta();
 
-        // Per run: setColor(background) + setColor(foreground); the four text flags
-        // are written unconditionally even though all of them are false here.
-        assertEquals("background + foreground color writes per run", 2 * CELLS, paint.color);
-        assertEquals("setFakeBoldText per run", CELLS, paint.fakeBold);
-        assertEquals("setUnderlineText per run", CELLS, paint.underline);
-        assertEquals("setTextSkewX per run", CELLS, paint.skew);
-        assertEquals("setStrikeThruText per run", CELLS, paint.strike);
+        assertEquals("printable ASCII skips WcWidth", 0, metrics.wcWidthCalls);
+        assertEquals("one text run per styled ASCII cell", CELLS, canvas.textRuns);
+        assertEquals("one background rect per styled cell", CELLS, canvas.rects);
+        assertEquals("foreground-only color writes on mTextPaint", CELLS, paint.color);
+        assertEquals("unchanged fakeBold not rewritten", 0, paint.fakeBold);
+        assertEquals("unchanged underline not rewritten", 0, paint.underline);
+        assertEquals("unchanged italic skew not rewritten", 0, paint.skew);
+        assertEquals("unchanged strikeThrough not rewritten", 0, paint.strike);
+    }
+
+    @Test
+    public void spaceOnlyRunsSkipDrawTextRunUnlessDecorated() {
+        TerminalRenderer renderer = new TerminalRenderer(21, Typeface.MONOSPACE);
+        CountingCanvas plainCanvas = new CountingCanvas();
+
+        // Blank screen with cursor hidden: all cells are default spaces.
+        renderer.render(frameFor("\u001b[?25l"), plainCanvas);
+        assertEquals("blank screen emits zero drawTextRun calls", 0, plainCanvas.textRuns);
+        assertEquals("blank screen emits zero background rects", 0, plainCanvas.rects);
+
+        // Underlined spaces must still invoke drawTextRun so the underline renders.
+        CountingCanvas underlineCanvas = new CountingCanvas();
+        renderer.render(frameFor("\u001b[?25l\u001b[4m   \u001b[0m"), underlineCanvas);
+        assertTrue("underlined spaces still draw text run", underlineCanvas.textRuns >= 1);
     }
 }

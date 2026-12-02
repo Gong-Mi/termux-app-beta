@@ -1,0 +1,116 @@
+package com.termux.view;
+
+import android.graphics.Canvas;
+import android.graphics.RecordingCanvas;
+import android.graphics.RenderNode;
+import android.os.Build;
+
+import androidx.annotation.RequiresApi;
+
+import com.termux.terminal.TerminalRenderRow;
+import com.termux.terminal.TextStyle;
+
+import java.util.Arrays;
+
+/**
+ * Per-row {@link RenderNode} cache for hardware-accelerated canvases on API 29+.
+ *
+ * <p>On Android HWUI, {@link android.view.View#invalidate()} re-records the View's
+ * DisplayList from scratch, so skipping clean rows directly on the outer canvas is
+ * unsafe under {@link android.view.View#LAYER_TYPE_NONE}. Caching one {@link RenderNode}
+ * per viewport row keyed by the immutable {@link TerminalRenderRow} identity plus
+ * per-row projection state (cursor/selection) lets untouched rows replay via a single
+ * {@link Canvas#drawRenderNode(RenderNode)} call without re-measuring or re-shaping text.</p>
+ */
+@RequiresApi(Build.VERSION_CODES.Q)
+final class TerminalRowNodeCache {
+
+    private RenderNode[] mNodes = new RenderNode[0];
+    private TerminalRenderRow[] mRows = new TerminalRenderRow[0];
+    private int[] mCursorCols = new int[0];
+    private int[] mSelX1s = new int[0];
+    private int[] mSelX2s = new int[0];
+
+    private int[] mPalette;
+    private boolean mReverseVideo;
+    private int mColumns;
+    private int mCursorStyle;
+    private int mCursorColor;
+    private int mCanvasWidth;
+    private int mRowCount;
+
+    void prepareFrame(TerminalRenderFrame frame, int[] palette, int canvasWidth, int rowCount) {
+        final int cursorColor = palette[TextStyle.COLOR_INDEX_CURSOR];
+        boolean frameInvalidated = mRowCount != rowCount
+            || mCanvasWidth != canvasWidth
+            || mColumns != frame.columns
+            || mReverseVideo != frame.reverseVideo
+            || mCursorStyle != frame.cursorStyle
+            || mCursorColor != cursorColor
+            || mPalette == null
+            || !Arrays.equals(mPalette, palette);
+
+        if (mNodes.length < rowCount) {
+            mNodes = Arrays.copyOf(mNodes, rowCount);
+            mRows = new TerminalRenderRow[rowCount];
+            mCursorCols = new int[rowCount];
+            mSelX1s = new int[rowCount];
+            mSelX2s = new int[rowCount];
+            frameInvalidated = true;
+        }
+
+        if (frameInvalidated) {
+            Arrays.fill(mRows, 0, rowCount, null);
+            mPalette = Arrays.copyOf(palette, palette.length);
+            mReverseVideo = frame.reverseVideo;
+            mColumns = frame.columns;
+            mCursorStyle = frame.cursorStyle;
+            mCursorColor = cursorColor;
+            mCanvasWidth = canvasWidth;
+            mRowCount = rowCount;
+        }
+    }
+
+    boolean tryDrawCachedRow(Canvas canvas, int rowIndex, TerminalRenderRow lineObject,
+                             int rowTop, int fontLineSpacing, int cursorX, int selx1, int selx2) {
+        RenderNode node = mNodes[rowIndex];
+        if (node == null || !node.hasDisplayList()) return false;
+        if (mRows[rowIndex] != lineObject) return false;
+        if (mCursorCols[rowIndex] != cursorX) return false;
+        if (mSelX1s[rowIndex] != selx1 || mSelX2s[rowIndex] != selx2) return false;
+
+        node.setPosition(0, rowTop, mCanvasWidth, rowTop + fontLineSpacing);
+        canvas.drawRenderNode(node);
+        return true;
+    }
+
+    RecordingCanvas beginRowRecording(int rowIndex, int rowTop, int fontLineSpacing) {
+        RenderNode node = mNodes[rowIndex];
+        if (node == null) {
+            node = new RenderNode("TermuxRow");
+            node.setClipToBounds(false);
+            mNodes[rowIndex] = node;
+        }
+        node.setPosition(0, rowTop, mCanvasWidth, rowTop + fontLineSpacing);
+        return node.beginRecording(mCanvasWidth, fontLineSpacing);
+    }
+
+    void endRowRecording(Canvas outerCanvas, int rowIndex, TerminalRenderRow lineObject,
+                         int cursorX, int selx1, int selx2) {
+        RenderNode node = mNodes[rowIndex];
+        node.endRecording();
+        mRows[rowIndex] = lineObject;
+        mCursorCols[rowIndex] = cursorX;
+        mSelX1s[rowIndex] = selx1;
+        mSelX2s[rowIndex] = selx2;
+        outerCanvas.drawRenderNode(node);
+    }
+
+    void abortRowRecording(int rowIndex) {
+        RenderNode node = mNodes[rowIndex];
+        if (node != null) {
+            node.endRecording();
+            mRows[rowIndex] = null;
+        }
+    }
+}

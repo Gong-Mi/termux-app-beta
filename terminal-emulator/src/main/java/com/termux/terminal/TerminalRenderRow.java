@@ -6,20 +6,30 @@ import java.util.Arrays;
 public final class TerminalRenderRow {
     private final char[] text;
     private final int spaceUsed;
+    private final int columns;
     private final long[] styles;
     private final boolean lineWrap;
-    /** columnStarts[c] = char index of first char belonging to display column c; length columns+1. */
-    private final int[] columnStarts;
+    /** Lazily built on first selection query: columnStarts[c] = char index of first char in column c. */
+    private volatile int[] columnStarts;
 
     TerminalRenderRow(TerminalRow source, int columns) {
         this.text = Arrays.copyOf(source.mText, source.mText.length);
         this.spaceUsed = source.getSpaceUsed();
+        this.columns = columns;
         this.styles = new long[columns];
         for (int column = 0; column < columns; column++) {
             this.styles[column] = source.getStyle(column);
         }
         this.lineWrap = source.mLineWrap;
-        this.columnStarts = buildColumnStarts(columns);
+    }
+
+    private int[] getOrBuildColumnStarts() {
+        int[] starts = this.columnStarts;
+        if (starts == null) {
+            starts = buildColumnStarts(this.columns);
+            this.columnStarts = starts;
+        }
+        return starts;
     }
 
     private int[] buildColumnStarts(int columns) {
@@ -28,16 +38,22 @@ public final class TerminalRenderRow {
         int currentColumn = 0;
         int currentCharIndex = 0;
         while (currentCharIndex < spaceUsed && currentColumn < columns) {
+            int charStart = currentCharIndex;
             char c = text[currentCharIndex++];
             int codePoint = Character.isHighSurrogate(c)
                 ? Character.toCodePoint(c, text[currentCharIndex++])
                 : c;
             int width = WcWidth.width(codePoint);
             if (width > 0) {
+                if (width == 2 && currentColumn + 1 < columns) {
+                    starts[currentColumn + 1] = charStart;
+                }
                 currentColumn += width;
                 if (currentColumn <= columns) {
                     starts[currentColumn] = currentCharIndex;
                 }
+            } else if (currentColumn <= columns) {
+                starts[currentColumn] = currentCharIndex;
             }
         }
         starts[columns] = spaceUsed;
@@ -83,7 +99,8 @@ public final class TerminalRenderRow {
      */
     public int findStartOfColumn(int column) {
         if (column < 0) column = 0;
-        if (column >= columnStarts.length) return spaceUsed;
-        return columnStarts[column];
+        int[] starts = getOrBuildColumnStarts();
+        if (column >= starts.length) return spaceUsed;
+        return starts[column];
     }
 }

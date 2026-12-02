@@ -564,6 +564,7 @@ public final class TerminalView extends View {
     public void onScreenUpdated(boolean skipScrolling) {
         if (mTermSession == null) return;
 
+        final int oldTopRow = mTopRow;
         int rowsInHistory = mTermSession.getActiveTranscriptRows();
         if (mTopRow < -rowsInHistory) mTopRow = -rowsInHistory;
 
@@ -608,9 +609,20 @@ public final class TerminalView extends View {
             mTopRow = 0;
         }
 
-        mTermSession.setViewport(mTopRow);
+        final boolean viewportChanged = (mTopRow != oldTopRow)
+            || (mLastModelFrame != null && mLastModelFrame.topRow != mTopRow);
+        if (viewportChanged) {
+            mTermSession.setViewport(mTopRow);
+        }
 
-        invalidate();
+        // Only invalidate when the viewport moved, no frame has been drawn yet, or an
+        // unconsumed frame is still waiting in the mailbox. Otherwise publishFrame()
+        // already drove/queued the draw for the latest revision and invalidating here
+        // would cause a redundant second full-screen onDraw().
+        if (viewportChanged || mLastRenderedFrame == null
+                || (mRenderMailbox != null && mRenderMailbox.peek() != null)) {
+            invalidate();
+        }
         if (mAccessibilityEnabled) setContentDescription(getText());
     }
 
