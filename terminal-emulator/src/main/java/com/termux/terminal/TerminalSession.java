@@ -95,12 +95,7 @@ public final class TerminalSession extends TerminalOutput {
     private volatile boolean mProcessReaderStopRequested;
 
     /** Java-side owners for the duplicated PTY descriptors. */
-    private final Object mPtyStreamLock = new Object();
-    // Audit L1-1: the dup'd descriptors must be closed explicitly exactly once;
-    // no Java stream wrapper owns them.
-    private FileDescriptor mPtyInputFd;
-    private FileDescriptor mPtyOutputFd;
-    private boolean mPtyStreamsCloseRequested;
+    private final PtyStreamGate mPtyGate = new PtyStreamGate();
 
     /** Exit was observed with WNOWAIT, before the PID can be reaped/reused. */
     private volatile boolean mProcessExited;
@@ -285,9 +280,7 @@ public final class TerminalSession extends TerminalOutput {
      */
     public void initializeEmulator(int columns, int rows, int cellWidthPixels, int cellHeightPixels) {
         mProcessExited = false;
-        synchronized (mPtyStreamLock) {
-            mPtyStreamsCloseRequested = false;
-        }
+        mPtyGate.reopen();
         mEmulator = new TerminalEmulator(this, columns, rows, cellWidthPixels, cellHeightPixels, mTranscriptRows, mEmulatorClient);
         mParserWorker = new TerminalParserWorker(mEmulator, mProcessToTerminalIOQueue, mFrameSink, mEmulatorClient, this, 64 * 1024, 32 * 1024);
         mParserWorker.start();
@@ -358,10 +351,7 @@ public final class TerminalSession extends TerminalOutput {
             JNI.close(mTerminalFileDescriptor);
             throw new IllegalStateException("Failed to configure nonblocking terminal pty descriptors", e);
         }
-        synchronized (mPtyStreamLock) {
-            mPtyInputFd = inputDescriptor;
-            mPtyOutputFd = outputDescriptor;
-        }
+        mPtyGate.register(inputDescriptor, outputDescriptor);
 
         new Thread("TermSessionInputReader[pid=" + mShellPid + "]") {
             @Override
@@ -943,14 +933,16 @@ public final class TerminalSession extends TerminalOutput {
     /**
      * Bounded nonblocking PTY read for the reader thread. Returns bytes read, or -1
      * when the reader must stop (close requested, EOF, hangup, or descriptor error).
-     * The actual Os.read/poll calls run inside mPtyStreamLock so closePtyStreams()
-     * can never close the descriptor while a syscall is in flight on it; with
-     * O_NONBLOCK the lock hold time is bounded by the 50 ms poll timeout.
+     * The actual Os.read/poll calls run inside the gate's input monitor so
+     * closePtyStreams() can never close the input descriptor while a syscall is
+     * in flight on it, while keeping the reader completely independent of writes
+     * on the output descriptor (so a 50 ms idle POLLIN wait never stalls
+     * interactive input).
      */
     private int readPtyNonblocking(FileDescriptor fd, byte[] buffer) {
         while (true) {
-            synchronized (mPtyStreamLock) {
-                if (mPtyStreamsCloseRequested) return -1;
+            synchronized (mPtyGate.inputMonitor()) {
+                if (mPtyGate.isCloseRequested()) return -1;
                 try {
                     int n = Os.read(fd, buffer, 0, buffer.length);
                     if (n > 0) return n;
@@ -977,8 +969,8 @@ public final class TerminalSession extends TerminalOutput {
     private boolean writePtyNonblocking(FileDescriptor fd, byte[] buffer, int length) {
         int offset = 0;
         while (offset < length) {
-            synchronized (mPtyStreamLock) {
-                if (mPtyStreamsCloseRequested) return false;
+            synchronized (mPtyGate.outputMonitor()) {
+                if (mPtyGate.isCloseRequested()) return false;
                 try {
                     int n = Os.write(fd, buffer, offset, length - offset);
                     if (n > 0) {
@@ -1000,7 +992,7 @@ public final class TerminalSession extends TerminalOutput {
     }
 
     /**
-     * Bounded poll on a PTY descriptor while holding mPtyStreamLock. Returns false
+     * Bounded poll on a PTY descriptor while holding its direction lock. Returns false
      * only when the descriptor is gone (POLLNVAL/EBADF); hangup and error events
      * return true so the next nonblocking read/write observes EIO through the
      * syscall itself and keeps the previous error-reporting semantics. The 50 ms
@@ -1022,27 +1014,22 @@ public final class TerminalSession extends TerminalOutput {
 
     /** Close Java-owned duplicate descriptors; the worker loops notice the flag. */
     private void closePtyStreams() {
-        final FileDescriptor inFd;
-        final FileDescriptor outFd;
-        synchronized (mPtyStreamLock) {
-            mPtyStreamsCloseRequested = true;
-            inFd = mPtyInputFd;
-            outFd = mPtyOutputFd;
-            mPtyInputFd = null;
-            mPtyOutputFd = null;
-        }
+        // Publish before taking either monitor: an active poll can finish, but
+        // neither worker can enter another I/O iteration while close is waiting.
+        PtyStreamGate.Fds fds = mPtyGate.requestClose();
+        if (fds == null) return;
         // Audit L1-1: close the dup'd descriptors explicitly and exactly once.
         // Errors are ignored: cleanupResources() still JNI.close()es the master.
-        if (inFd != null) {
+        if (fds.input != null) {
             try {
-                Os.close(inFd);
+                Os.close(fds.input);
             } catch (ErrnoException ignored) {
                 // EBADF or already closed: the master JNI.close still follows.
             }
         }
-        if (outFd != null) {
+        if (fds.output != null) {
             try {
-                Os.close(outFd);
+                Os.close(fds.output);
             } catch (ErrnoException ignored) {
                 // Same as above.
             }
