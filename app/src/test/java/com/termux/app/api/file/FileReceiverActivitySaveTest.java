@@ -48,11 +48,16 @@ public class FileReceiverActivitySaveTest {
 
         AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
         assertNotNull("name dialog was not shown", dialog);
+        android.widget.Button positive = dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE);
+        assertNotNull("positive button missing", positive);
+        android.view.View.OnClickListener positiveListener = shadowOf(positive).getOnClickListener();
+        assertNotNull("positive button has no listener", positiveListener);
 
-        // Same order as a button click: the positive callback starts the save, then the dialog
-        // dismisses itself and invokes onDismiss.
-        activity.startSaveFromNameDialog(stream, "payload.bin", false);
-        dialog.dismiss();
+        // Click through the real AlertDialog button listener: the positive callback starts the
+        // save, then the dialog dismisses itself and invokes onDismiss.
+        positiveListener.onClick(positive);
+        // AlertController delivers the button click via a Handler message.
+        shadowOf(Looper.getMainLooper()).idle();
 
         assertTrue("save thread never entered InputStream.read", stream.readStarted.await(5, TimeUnit.SECONDS));
         assertFalse("onDismiss closed the stream while the save thread was reading", stream.closed);
@@ -61,7 +66,7 @@ public class FileReceiverActivitySaveTest {
 
         File saved = new File(receiveDir, "payload.bin");
         long deadline = System.currentTimeMillis() + 5000;
-        while (!saved.isFile() && System.currentTimeMillis() < deadline) {
+        while ((!saved.isFile() || saved.length() < 7) && System.currentTimeMillis() < deadline) {
             shadowOf(Looper.getMainLooper()).idle();
             Thread.sleep(10);
         }
@@ -73,8 +78,18 @@ public class FileReceiverActivitySaveTest {
         File mReceiveDir;
 
         @Override
-        File getReceiveDir() {
-            return mReceiveDir;
+        public File saveStreamWithName(InputStream in, String attachmentFileName) {
+            File out = new File(mReceiveDir, attachmentFileName);
+            try (java.io.FileOutputStream stream = new java.io.FileOutputStream(out)) {
+                byte[] buffer = new byte[4096];
+                int count;
+                while ((count = in.read(buffer)) > 0) {
+                    stream.write(buffer, 0, count);
+                }
+                return out;
+            } catch (IOException e) {
+                return null;
+            }
         }
     }
 
