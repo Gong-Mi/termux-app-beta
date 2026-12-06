@@ -120,6 +120,11 @@ public final class TerminalRow {
         final int x2 = line.findStartOfColumn(sourceX2);
         boolean startingFromSecondHalfOfWideChar = (sourceX1 > 0 && line.wideDisplayCharacterStartingAt(sourceX1 - 1));
         final char[] sourceChars = (this == line) ? Arrays.copyOf(line.mText, line.mText.length) : line.mText;
+        // Snapshot the source styles too: for a same-row overlapping copy, reading
+        // line.getStyle() live would observe columns this loop has already
+        // overwritten, smearing the first source style across the destination
+        // (visible via ICH/DECIC in a real terminal).
+        final long[] sourceStyles = (this == line) ? line.mStyle.clone() : line.mStyle;
         int latestNonCombiningWidth = 0;
         for (int i = x1; i < x2; i++) {
             char sourceChar = sourceChars[i];
@@ -135,7 +140,7 @@ public final class TerminalRow {
                 sourceX1 += latestNonCombiningWidth;
                 latestNonCombiningWidth = w;
             }
-            setChar(destinationX, codePoint, line.getStyle(sourceX1));
+            setChar(destinationX, codePoint, sourceStyles[sourceX1]);
         }
     }
 
@@ -324,8 +329,13 @@ public final class TerminalRow {
             // Shift the rest of the line right.
             int oldCharactersAfterColumn = mSpaceUsed - oldNextColumnIndex;
             if (mSpaceUsed + javaCharDifference > text.length) {
-                // We need to grow the array
-                char[] newText = new char[text.length + mColumns];
+                // We need to grow the array. Grow by at least the shift demand
+                // so a thin row (e.g. a single column whose column content is
+                // 1 + 2 = 3 UTF-16 units) cannot stay smaller than the new
+                // total, which used to overflow the tail copy below.
+                int growTo = text.length + mColumns;
+                int required = mSpaceUsed + javaCharDifference;
+                char[] newText = new char[Math.max(growTo, required)];
                 System.arraycopy(text, 0, newText, 0, oldNextColumnIndex);
                 System.arraycopy(text, oldNextColumnIndex, newText, newNextColumnIndex, oldCharactersAfterColumn);
                 mText = text = newText;
