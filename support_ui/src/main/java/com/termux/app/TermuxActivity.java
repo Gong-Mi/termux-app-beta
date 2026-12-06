@@ -370,6 +370,10 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
         if (mTermuxService != null) {
             // Do not leave service and session clients with references to activity.
+            if (mTerminalView != null) {
+                TerminalSession session = mTerminalView.getCurrentSession();
+                if (session != null) session.detachFrameSink();
+            }
             mTermuxService.unsetTermuxTerminalSessionClient();
             mTermuxService = null;
         }

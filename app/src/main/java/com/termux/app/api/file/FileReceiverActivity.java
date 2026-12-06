@@ -50,6 +50,9 @@ public class FileReceiverActivity extends AppCompatActivity {
      */
     boolean mFinishOnDismissNameDialog = true;
 
+    /** Error from the last {@link #saveStreamWithName} attempt; shown by the UI-thread callback. */
+    private String mSaveError;
+
     private static final String API_TAG = TermuxConstants.TERMUX_APP_NAME + "FileReceiver";
 
     private static final String LOG_TAG = "FileReceiverActivity";
@@ -59,6 +62,11 @@ public class FileReceiverActivity extends AppCompatActivity {
 
         return Patterns.WEB_URL.matcher(sharedText).matches()
             || Pattern.matches("magnet:\\?xt=urn:btih:.*?", sharedText);
+    }
+
+    /** Strip any path components supplied via DISPLAY_NAME/EXTRA_TITLE before joining. */
+    static String sanitizeFileName(String attachmentFileName) {
+        return attachmentFileName == null ? null : new File(attachmentFileName).getName();
     }
 
     @Override
@@ -161,9 +169,11 @@ public class FileReceiverActivity extends AppCompatActivity {
 
     void promptNameAndSave(final InputStream in, final String attachmentFileName) {
         TextInputDialogUtils.textInput(this, R.string.title_file_received, attachmentFileName,
-            R.string.action_file_received_edit, text -> {
-                File outFile = saveStreamWithName(in, text);
-                if (outFile == null) return;
+            R.string.action_file_received_edit, text -> saveStreamWithNameAsync(in, text, (outFile, error) -> {
+                if (outFile == null) {
+                    if (error != null) showErrorDialogAndQuit(error);
+                    return;
+                }
 
                 final File editorProgramFile = new File(EDITOR_PROGRAM);
                 if (!editorProgramFile.isFile()) {
@@ -183,36 +193,43 @@ public class FileReceiverActivity extends AppCompatActivity {
                 executeIntent.putExtra(TERMUX_SERVICE.EXTRA_ARGUMENTS, new String[]{outFile.getAbsolutePath()});
                 startService(executeIntent);
                 finish();
-            },
-            R.string.action_file_received_open_directory, text -> {
-                if (saveStreamWithName(in, text) == null) return;
+            }),
+            R.string.action_file_received_open_directory, text -> saveStreamWithNameAsync(in, text, (outFile, error) -> {
+                if (outFile == null) {
+                    if (error != null) showErrorDialogAndQuit(error);
+                    return;
+                }
 
                 Intent executeIntent = new Intent(TERMUX_SERVICE.ACTION_SERVICE_EXECUTE);
                 executeIntent.putExtra(TERMUX_SERVICE.EXTRA_WORKDIR, TERMUX_RECEIVEDIR);
                 executeIntent.setClass(FileReceiverActivity.this, TermuxService.class);
                 startService(executeIntent);
                 finish();
-            },
-            android.R.string.cancel, text -> finish(), dialog -> {
-                if (mFinishOnDismissNameDialog) finish();
+            }),
+            android.R.string.cancel, text -> { closeQuietly(in); finish(); }, dialog -> {
+                if (mFinishOnDismissNameDialog) { closeQuietly(in); finish(); }
             });
     }
 
     public File saveStreamWithName(InputStream in, String attachmentFileName) {
         File receiveDir = new File(TERMUX_RECEIVEDIR);
+        mSaveError = null;
 
-        if (DataUtils.isNullOrEmpty(attachmentFileName)) {
-            showErrorDialogAndQuit("File name cannot be null or empty");
+        // A DISPLAY_NAME/EXTRA_TITLE supplied by another app must never escape the receive
+        // directory: strip any path components before joining.
+        final String safeName = sanitizeFileName(attachmentFileName);
+        if (DataUtils.isNullOrEmpty(safeName)) {
+            mSaveError = "File name cannot be null or empty";
             return null;
         }
 
         if (!receiveDir.isDirectory() && !receiveDir.mkdirs()) {
-            showErrorDialogAndQuit("Cannot create directory: " + receiveDir.getAbsolutePath());
+            mSaveError = "Cannot create directory: " + receiveDir.getAbsolutePath();
             return null;
         }
 
         try {
-            final File outFile = new File(receiveDir, attachmentFileName);
+            final File outFile = new File(receiveDir, safeName);
             try (FileOutputStream f = new FileOutputStream(outFile)) {
                 byte[] buffer = new byte[4096];
                 int readBytes;
@@ -222,10 +239,31 @@ public class FileReceiverActivity extends AppCompatActivity {
             }
             return outFile;
         } catch (IOException e) {
-            showErrorDialogAndQuit("Error saving file:\n\n" + e);
+            mSaveError = "Error saving file:\n\n" + e;
             Logger.logStackTraceWithMessage(LOG_TAG, "Error saving file", e);
             return null;
+        } finally {
+            closeQuietly(in);
         }
+    }
+
+    private void saveStreamWithNameAsync(InputStream in, String attachmentFileName, SaveCallback callback) {
+        new Thread(() -> {
+            File outFile = saveStreamWithName(in, attachmentFileName);
+            final String error = mSaveError;
+            runOnUiThread(() -> callback.onSaved(outFile, error));
+        }, "file-receiver-save").start();
+    }
+
+    interface SaveCallback {
+        void onSaved(File outFile, String error);
+    }
+
+    private static void closeQuietly(InputStream in) {
+        if (in == null) return;
+        try {
+            in.close();
+        } catch (IOException ignored) { }
     }
 
     void handleUrlAndFinish(final String url) {

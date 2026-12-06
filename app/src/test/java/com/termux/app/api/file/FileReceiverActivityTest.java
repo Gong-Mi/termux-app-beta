@@ -33,4 +33,11 @@ public class FileReceiverActivityTest {
         }
     }
 
+    @Test
+    public void fileNameTraversalIsStripped() {
+        Assert.assertEquals("passwd", FileReceiverActivity.sanitizeFileName("../../etc/passwd"));
+        Assert.assertEquals("notes.txt", FileReceiverActivity.sanitizeFileName("notes.txt"));
+        Assert.assertNull(FileReceiverActivity.sanitizeFileName(null));
+    }
+
 }
