@@ -437,8 +437,9 @@ public class TextSelectionCursorController implements CursorController {
     private boolean selectionRowsInFrame(TerminalRenderFrame frame) {
         int first = frame.topRow;
         int lastExclusive = frame.endRow;
-        // Empty / invalid selection.
-        if (mSelY1 < 0 || mSelY2 < 0) return true;
+        // Transcript history rows are negative; they are only "in frame" when the frame
+        // itself covers them (scrolled-back viewport). Otherwise the session snapshot is
+        // the authoritative source, so fall through to the fallback branch.
         int y1 = Math.min(mSelY1, mSelY2);
         int y2 = Math.max(mSelY1, mSelY2);
         return y1 >= first && y2 < lastExclusive;

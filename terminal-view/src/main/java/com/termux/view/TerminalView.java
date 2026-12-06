@@ -644,6 +644,7 @@ public final class TerminalView extends View {
         // New font metrics invalidate every pixel of the previous layer rendering.
         mLastRenderedFrame = null;
         updateSize();
+        invalidate();
     }
 
     public void setTypeface(Typeface newTypeface) {

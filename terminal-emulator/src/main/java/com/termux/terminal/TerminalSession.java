@@ -239,7 +239,13 @@ public final class TerminalSession extends TerminalOutput {
         if (mEmulator == null) {
             initializeEmulator(columns, rows, cellWidthPixels, cellHeightPixels);
         } else {
-            JNI.setPtyWindowSize(mTerminalFileDescriptor, rows, columns, cellWidthPixels, cellHeightPixels);
+            synchronized (this) {
+                // cleanupResources() flips the descriptor to -1 under this lock before it
+                // closes the fd outside the lock; reading it here prevents ioctl() racing
+                // with an fd number that has been reused by another thread.
+                if (mProcessExited || mTerminalFileDescriptor < 0) return;
+                JNI.setPtyWindowSize(mTerminalFileDescriptor, rows, columns, cellWidthPixels, cellHeightPixels);
+            }
             mParserWorker.requestResize(columns, rows, cellWidthPixels, cellHeightPixels);
         }
     }

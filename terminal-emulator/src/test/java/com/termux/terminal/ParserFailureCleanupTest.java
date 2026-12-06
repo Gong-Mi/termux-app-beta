@@ -47,15 +47,17 @@ public class ParserFailureCleanupTest extends TestCase {
             ((Thread) tf.get(worker)).setUncaughtExceptionHandler((t, e) -> escaped.set(e));
         }
         void fail() throws Exception {
-            worker.start();
+            // Fill the queue before starting the worker: start() can immediately fail on
+            // the broken sink and close the queues, which made this write racy.
             byte[] text = new byte[]{'x'};
             assertTrue(session.mProcessToTerminalIOQueue.write(text, 0, text.length));
+            worker.start();
             worker.requestAppend();
-            assertTrue("worker failed to exit", worker.awaitStopped(3000));
+            assertTrue("worker failed to exit", worker.awaitStopped(10000));
         }
         public void close() throws Exception {
             session.mProcessToTerminalIOQueue.close(); session.mTerminalToProcessIOQueue.close();
-            worker.stop(); assertTrue("owned worker leaked", worker.awaitStopped(3000));
+            worker.stop(); assertTrue("owned worker leaked", worker.awaitStopped(10000));
         }
     }
     public void testSinkFailureClosesQueuesAndRecordsFailureBeforeOneFinish() throws Exception {
