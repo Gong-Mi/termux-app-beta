@@ -296,6 +296,14 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
         if (mIsInvalidState) return;
 
+        if (mTermuxService != null && mTermuxService.wantsToStop()) {
+            // The service was stopped from the notification while this activity was in the
+            // background. The binding keeps the service alive, so finish instead of showing a
+            // zombie session-less activity.
+            finishActivityIfNotFinishing();
+            return;
+        }
+
         mIsVisible = true;
 
         if (mTermuxTerminalSessionActivityClient != null)
@@ -408,6 +416,11 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         Logger.logDebug(LOG_TAG, "onServiceConnected");
 
         mTermuxService = ((TermuxService.LocalBinder) service).service;
+
+        if (mTermuxService.wantsToStop()) {
+            finishActivityIfNotFinishing();
+            return;
+        }
 
         setTermuxSessionsListView();
 

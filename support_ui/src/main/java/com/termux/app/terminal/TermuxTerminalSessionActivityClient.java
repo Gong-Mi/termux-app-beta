@@ -350,6 +350,14 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
 
         mActivity.runOnUiThread(() -> {
             if (mActivity.getTerminalView().attachSession(session)) {
+                // A rebuilt Activity has a fresh TerminalView with no session at onResume(), so
+                // TermuxTerminalViewClient.onResume() cannot start the cursor blinker. When the
+                // old session is already initialized, updateSize() sees unchanged rows/columns and
+                // skips onEmulatorSet(); start the blinker here instead.
+                if (mActivity.isVisible()) {
+                    TermuxTerminalViewClient viewClient = mActivity.getTermuxTerminalViewClient();
+                    if (viewClient != null) viewClient.onEmulatorSet();
+                }
                 // notify about switched session if not already displaying the session
                 notifyOfSessionChange();
             }

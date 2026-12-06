@@ -136,6 +136,9 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
      * Should be called when mActivity.onStop() is called
      */
     public void onStop() {
+        // Do not let the delayed "show soft keyboard" request run after the activity stopped.
+        mActivity.getTerminalView().removeCallbacks(getShowSoftKeyboardRunnable());
+
         // Stop terminal cursor blinking if enabled
         setTerminalCursorBlinkerState(false);
     }

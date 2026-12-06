@@ -46,9 +46,13 @@ public class FileReceiverActivity extends AppCompatActivity {
      * If the activity should be finished when the name input dialog is dismissed. This is disabled
      * before showing an error dialog, since the act of showing the error dialog will cause the
      * name input dialog to be implicitly dismissed, and we do not want to finish the activity directly
-     * when showing the error dialog.
+     * when showing the error dialog. It is also disabled while an async save owns the InputStream,
+     * since the dialog dismisses itself right after the positive/neutral button callback returns.
      */
     boolean mFinishOnDismissNameDialog = true;
+
+    /** Guards against re-handling the same intent from a later onResume() (screen off/on, split screen). */
+    private boolean mIntentHandled;
 
     /** Error from the last {@link #saveStreamWithName} attempt; shown by the UI-thread callback. */
     private String mSaveError;
@@ -72,6 +76,11 @@ public class FileReceiverActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+
+        // onResume() can run again after screen off/on or split-screen focus changes. Re-reading
+        // the same ACTION_SEND intent would open a second InputStream and stack another name dialog.
+        if (mIntentHandled) return;
+        mIntentHandled = true;
 
         final Intent intent = getIntent();
         final String action = intent.getAction();
@@ -169,50 +178,68 @@ public class FileReceiverActivity extends AppCompatActivity {
 
     void promptNameAndSave(final InputStream in, final String attachmentFileName) {
         TextInputDialogUtils.textInput(this, R.string.title_file_received, attachmentFileName,
-            R.string.action_file_received_edit, text -> saveStreamWithNameAsync(in, text, (outFile, error) -> {
-                if (outFile == null) {
-                    if (error != null) showErrorDialogAndQuit(error);
-                    return;
-                }
-
-                final File editorProgramFile = new File(EDITOR_PROGRAM);
-                if (!editorProgramFile.isFile()) {
-                    showErrorDialogAndQuit("The following file does not exist:\n$HOME/bin/termux-file-editor\n\n"
-                        + "Create this file as a script or a symlink - it will be called with the received file as only argument.");
-                    return;
-                }
-
-                // Do this for the user if necessary:
-                //noinspection ResultOfMethodCallIgnored
-                editorProgramFile.setExecutable(true);
-
-                final Uri scriptUri = UriUtils.getFileUri(EDITOR_PROGRAM);
-
-                Intent executeIntent = new Intent(TERMUX_SERVICE.ACTION_SERVICE_EXECUTE, scriptUri);
-                executeIntent.setClass(FileReceiverActivity.this, TermuxService.class);
-                executeIntent.putExtra(TERMUX_SERVICE.EXTRA_ARGUMENTS, new String[]{outFile.getAbsolutePath()});
-                startService(executeIntent);
+            R.string.action_file_received_edit, text -> startSaveFromNameDialog(in, text, true),
+            R.string.action_file_received_open_directory, text -> startSaveFromNameDialog(in, text, false),
+            android.R.string.cancel, text -> {
+                mFinishOnDismissNameDialog = false;
+                closeQuietly(in);
                 finish();
-            }),
-            R.string.action_file_received_open_directory, text -> saveStreamWithNameAsync(in, text, (outFile, error) -> {
-                if (outFile == null) {
-                    if (error != null) showErrorDialogAndQuit(error);
-                    return;
-                }
+            }, dialog -> handleNameDialogDismissed(in));
+    }
 
+    /**
+     * The positive/neutral button callback. The dialog dismisses itself immediately after this
+     * returns, so the save thread must own {@code in} before that dismiss fires.
+     */
+    void startSaveFromNameDialog(InputStream in, String text, boolean openEditor) {
+        mFinishOnDismissNameDialog = false;
+        saveStreamWithNameAsync(in, text, (outFile, error) -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (outFile == null) {
+                if (error != null) showErrorDialogAndQuit(error);
+                return;
+            }
+
+            if (!openEditor) {
                 Intent executeIntent = new Intent(TERMUX_SERVICE.ACTION_SERVICE_EXECUTE);
                 executeIntent.putExtra(TERMUX_SERVICE.EXTRA_WORKDIR, TERMUX_RECEIVEDIR);
                 executeIntent.setClass(FileReceiverActivity.this, TermuxService.class);
                 startService(executeIntent);
                 finish();
-            }),
-            android.R.string.cancel, text -> { closeQuietly(in); finish(); }, dialog -> {
-                if (mFinishOnDismissNameDialog) { closeQuietly(in); finish(); }
-            });
+                return;
+            }
+
+            final File editorProgramFile = new File(EDITOR_PROGRAM);
+            if (!editorProgramFile.isFile()) {
+                showErrorDialogAndQuit("The following file does not exist:\n$HOME/bin/termux-file-editor\n\n"
+                    + "Create this file as a script or a symlink - it will be called with the received file as only argument.");
+                return;
+            }
+
+            // Do this for the user if necessary:
+            //noinspection ResultOfMethodCallIgnored
+            editorProgramFile.setExecutable(true);
+
+            final Uri scriptUri = UriUtils.getFileUri(EDITOR_PROGRAM);
+
+            Intent executeIntent = new Intent(TERMUX_SERVICE.ACTION_SERVICE_EXECUTE, scriptUri);
+            executeIntent.setClass(FileReceiverActivity.this, TermuxService.class);
+            executeIntent.putExtra(TERMUX_SERVICE.EXTRA_ARGUMENTS, new String[]{outFile.getAbsolutePath()});
+            startService(executeIntent);
+            finish();
+        });
+    }
+
+    /** Called from the name dialog's onDismiss; only a user cancel/back may close the stream here. */
+    void handleNameDialogDismissed(InputStream in) {
+        if (mFinishOnDismissNameDialog) {
+            closeQuietly(in);
+            finish();
+        }
     }
 
     public File saveStreamWithName(InputStream in, String attachmentFileName) {
-        File receiveDir = new File(TERMUX_RECEIVEDIR);
+        File receiveDir = getReceiveDir();
         mSaveError = null;
 
         // A DISPLAY_NAME/EXTRA_TITLE supplied by another app must never escape the receive
@@ -245,6 +272,11 @@ public class FileReceiverActivity extends AppCompatActivity {
         } finally {
             closeQuietly(in);
         }
+    }
+
+    /** Overridable so behavior tests can redirect the save directory without touching $HOME. */
+    File getReceiveDir() {
+        return new File(TERMUX_RECEIVEDIR);
     }
 
     private void saveStreamWithNameAsync(InputStream in, String attachmentFileName, SaveCallback callback) {

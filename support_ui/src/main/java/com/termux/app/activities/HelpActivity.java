@@ -59,10 +59,21 @@ public final class HelpActivity extends AppCompatActivity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
+                if (isFinishing() || isDestroyed()) return;
                 setContentView(mWebView);
             }
         });
         mWebView.loadUrl(TermuxConstants.TERMUX_WIKI_URL);
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (mWebView != null) {
+            mWebView.stopLoading();
+            mWebView.destroy();
+            mWebView = null;
+        }
+        super.onDestroy();
     }
 
     @Override

@@ -1,5 +1,6 @@
 package com.termux.app.activities;
 
+import android.app.Activity;
 import android.content.Context;
 import android.os.Bundle;
 import android.os.Environment;
@@ -78,7 +79,7 @@ public class SettingsActivity extends AppCompatActivity {
             if (termuxAPIPreference != null) {
                 TermuxAPIAppSharedPreferences preferences = TermuxAPIAppSharedPreferences.build(context, false);
                 // If failed to get app preferences, then likely app is not installed, so do not show its preference
-                termuxAPIPreference.setVisible(preferences != null);
+                setPreferenceVisible(termuxAPIPreference, preferences != null);
             }
         }
 
@@ -87,7 +88,7 @@ public class SettingsActivity extends AppCompatActivity {
             if (termuxFloatPreference != null) {
                 TermuxFloatAppSharedPreferences preferences = TermuxFloatAppSharedPreferences.build(context, false);
                 // If failed to get app preferences, then likely app is not installed, so do not show its preference
-                termuxFloatPreference.setVisible(preferences != null);
+                setPreferenceVisible(termuxFloatPreference, preferences != null);
             }
         }
 
@@ -96,7 +97,7 @@ public class SettingsActivity extends AppCompatActivity {
             if (termuxTaskerPreference != null) {
                 TermuxTaskerAppSharedPreferences preferences = TermuxTaskerAppSharedPreferences.build(context, false);
                 // If failed to get app preferences, then likely app is not installed, so do not show its preference
-                termuxTaskerPreference.setVisible(preferences != null);
+                setPreferenceVisible(termuxTaskerPreference, preferences != null);
             }
         }
 
@@ -105,7 +106,7 @@ public class SettingsActivity extends AppCompatActivity {
             if (termuxWidgetPreference != null) {
                 TermuxWidgetAppSharedPreferences preferences = TermuxWidgetAppSharedPreferences.build(context, false);
                 // If failed to get app preferences, then likely app is not installed, so do not show its preference
-                termuxWidgetPreference.setVisible(preferences != null);
+                setPreferenceVisible(termuxWidgetPreference, preferences != null);
             }
         }
 
@@ -151,10 +152,10 @@ public class SettingsActivity extends AppCompatActivity {
                     // Check Fund solicitations: https://pay.google.com/intl/en_in/about/policy/
                     String apkRelease = TermuxUtils.getAPKRelease(signingCertificateSHA256Digest);
                     if (apkRelease == null || apkRelease.equals(TermuxConstants.APK_RELEASE_GOOGLE_PLAYSTORE_SIGNING_CERTIFICATE_SHA256_DIGEST)) {
-                        donatePreference.setVisible(false);
+                        setPreferenceVisible(donatePreference, false);
                         return;
                     } else {
-                        donatePreference.setVisible(true);
+                        setPreferenceVisible(donatePreference, true);
                     }
                 }
 
@@ -163,6 +164,15 @@ public class SettingsActivity extends AppCompatActivity {
                     return true;
                 });
             }
+        }
+
+        /** Preference.setVisible() touches the preference adapter, so it must run on the main thread. */
+        private void setPreferenceVisible(@NonNull Preference preference, boolean visible) {
+            Activity activity = getActivity();
+            if (activity == null) return;
+            activity.runOnUiThread(() -> {
+                if (isAdded()) preference.setVisible(visible);
+            });
         }
     }
 

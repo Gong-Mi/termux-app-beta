@@ -28,4 +28,19 @@ public class TermuxTerminalSessionServiceClient extends TermuxTerminalSessionCli
             termuxSession.getExecutionCommand().mPid = pid;
     }
 
+    /**
+     * The activity is gone, so no activity client will force-finish a plugin session whose result
+     * is still pending. Without this, the session lingers and the caller's PendingIntent is never
+     * answered. This callback arrives on the main thread via TerminalSessionClientMainThreadWrapper.
+     */
+    @Override
+    public void onSessionFinished(@NonNull TerminalSession finishedSession) {
+        TermuxSession termuxSession = mService.getTermuxSessionForTerminalSession(finishedSession);
+        if (termuxSession == null) return;
+        if (termuxSession.getExecutionCommand() != null &&
+            termuxSession.getExecutionCommand().isPluginExecutionCommandWithPendingResult()) {
+            mService.removeTermuxSession(finishedSession);
+        }
+    }
+
 }
