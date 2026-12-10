@@ -85,12 +85,57 @@ class PtyOwnershipGuardTest(unittest.TestCase):
                     '/* output descriptor left blocking */', 'nonblocking output descriptor setup')
 
     def test_writer_close_request_must_be_checked(self):
-        self.reject('if (mPtyStreamsCloseRequested) return false;',
+        self.reject('if (mPtyGate.isCloseRequested()) return false;',
                     '/* writer ignores close requests */', 'writer stop is rejected after close')
 
     def test_reader_close_request_must_be_checked(self):
-        self.reject('if (mPtyStreamsCloseRequested) return -1;',
+        self.reject('if (mPtyGate.isCloseRequested()) return -1;',
                     '/* reader ignores close requests */', 'reader stop is rejected after close')
+
+    def test_dup_pair_must_be_registered_with_the_gate(self):
+        self.reject('mPtyGate.register(inputDescriptor, outputDescriptor);',
+                    '/* pair never registered */',
+                    'dup descriptor pair retained by the stream gate')
+
+    def test_cleanup_must_close_the_detached_input_duplicate(self):
+        self.reject('Os.close(fds.input);', '/* input duplicate leaked */',
+                    'cleanup closes the detached input duplicate')
+
+    def test_cleanup_must_close_the_detached_output_duplicate(self):
+        self.reject('Os.close(fds.output);', '/* output duplicate leaked */',
+                    'cleanup closes the detached output duplicate')
+
+    def test_close_must_act_only_on_the_detached_pair(self):
+        self.reject('if (fds == null) return;', '/* second close admitted */',
+                    'close acts only on the detached pair')
+
+    def test_reader_syscall_must_run_under_the_input_monitor(self):
+        self.reject('synchronized (mPtyGate.inputMonitor()) {', '{',
+                    'reader syscall runs under the input monitor')
+
+    def test_writer_syscall_must_run_under_the_output_monitor(self):
+        self.reject('synchronized (mPtyGate.outputMonitor()) {', '{',
+                    'writer syscall runs under the output monitor')
+
+    def test_reader_must_check_close_before_reading(self):
+        # Both fragments stay in the source; only their order inside the
+        # monitor changes, so only the ordering contract can reject it.
+        self.reject('if (mPtyGate.isCloseRequested()) return -1;\n'
+                    '                try {\n'
+                    '                    int n = Os.read(fd, buffer, 0, buffer.length);',
+                    'try {\n'
+                    '                    int n = Os.read(fd, buffer, 0, buffer.length);\n'
+                    '                    if (mPtyGate.isCloseRequested()) return -1;',
+                    'reader checks the close request under the monitor before reading')
+
+    def test_writer_must_check_close_before_writing(self):
+        self.reject('if (mPtyGate.isCloseRequested()) return false;\n'
+                    '                try {\n'
+                    '                    int n = Os.write(fd, buffer, offset, length - offset);',
+                    'try {\n'
+                    '                    int n = Os.write(fd, buffer, offset, length - offset);\n'
+                    '                    if (mPtyGate.isCloseRequested()) return false;',
+                    'writer checks the close request under the monitor before writing')
 
     def test_raw_descriptor_cannot_be_given_to_a_blocking_stream(self):
         self.reject('int read = readPtyNonblocking(inputDescriptor, buffer);',
