@@ -7,7 +7,13 @@ wrong --tests filters) without failing the run. This step makes the CI
 verify that the modules we rely on actually executed tests.
 
 Usage:
-  python3 verify_tests.py --require-module=app --require-module=terminal-emulator
+  python3 verify_tests.py --require-module=app --require-module=terminal-emulator \
+    --require-module=terminal-view --require-module=termux-shared --require-module=support_ui
+
+Name every module whose unit tests must run. Requiring only some modules
+leaves the others unprotected: their suites can disappear and the job
+stays green. scripts/test_ci_gates.py pins the ci.yml roster to the set of
+modules that have a src/test source set.
 """
 import glob
 import sys

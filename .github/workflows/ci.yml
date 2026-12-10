@@ -102,7 +102,12 @@ jobs:
           if [ "$RUNNER_ARCH" = "ARM64" ]; then
             python3 .github/workflows/verify_tests.py --require-module=terminal-emulator
           else
-            python3 .github/workflows/verify_tests.py --require-module=app --require-module=terminal-emulator
+            # Every module with a src/test source set must report tests; a suite
+            # that silently stops running (wrong filter, source-set regression)
+            # must fail the job instead of passing with zero tests.
+            python3 .github/workflows/verify_tests.py --require-module=app \
+              --require-module=terminal-emulator --require-module=terminal-view \
+              --require-module=termux-shared --require-module=support_ui
           fi
 
   build-apk:
