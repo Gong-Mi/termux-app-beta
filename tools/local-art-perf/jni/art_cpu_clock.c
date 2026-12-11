@@ -23,6 +23,80 @@ typedef struct {
     size_t count;
 } perf_session;
 
+typedef struct { uint32_t magic, op; } perf_request;
+typedef struct {
+    int64_t value;
+    int32_t error, count;
+    uint64_t affinity_checks, affinity_failures;
+} perf_response;
+
+#define PERF_REQ_MAGIC 0x54585046u
+#define PERF_REQ_BEGIN 1
+#define PERF_REQ_END 2
+
+static jlongArray make_longs(JNIEnv *env, const jlong *values, jsize count);
+
+static int fd_write_full(int fd, const void *buf, size_t n) {
+    const char *p = (const char *)buf;
+    while (n) {
+        ssize_t k = write(fd, p, n);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) return -1;
+        p += k;
+        n -= (size_t)k;
+    }
+    return 0;
+}
+
+static int fd_read_full(int fd, void *buf, size_t n) {
+    char *p = (char *)buf;
+    while (n) {
+        ssize_t k = read(fd, p, n);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) return -1;
+        p += k;
+        n -= (size_t)k;
+    }
+    return 0;
+}
+
+static int supervisor_fds(int *request_fd, int *response_fd) {
+    const char *request = getenv("TERMUX_PERF_REQUEST_FD");
+    const char *response = getenv("TERMUX_PERF_RESPONSE_FD");
+    if (request == NULL && response == NULL) return 0;
+    if (request == NULL || response == NULL) return -1;
+    char *end = NULL;
+    long req = strtol(request, &end, 10);
+    if (end == request || *end != '\0' || req < 0 || req > 1024) return -1;
+    end = NULL;
+    long resp = strtol(response, &end, 10);
+    if (end == response || *end != '\0' || resp < 0 || resp > 1024 || resp == req) return -1;
+    *request_fd = (int)req;
+    *response_fd = (int)resp;
+    return 1;
+}
+
+static jlongArray supervised_call(JNIEnv *env, uint32_t op, jboolean beginning) {
+    int request_fd = -1, response_fd = -1;
+    if (supervisor_fds(&request_fd, &response_fd) != 1) {
+        jlong values[4] = {0, EBADF, 0, 1};
+        return make_longs(env, values, 4);
+    }
+    perf_request request = {PERF_REQ_MAGIC, op};
+    perf_response response;
+    memset(&response, 0, sizeof(response));
+    int failure = 0;
+    if (fd_write_full(request_fd, &request, sizeof(request)) != 0) failure = errno;
+    if (failure == 0 && fd_read_full(response_fd, &response, sizeof(response)) != 0) failure = errno;
+    if (failure != 0) {
+        jlong values[6] = {0, failure, 0, 1, 0, 0};
+        return make_longs(env, values, 6);
+    }
+    jlong values[6] = {(jlong) response.value, response.error, response.count, 1,
+                       (jlong) response.affinity_checks, (jlong) response.affinity_failures};
+    return make_longs(env, values, beginning ? 4 : 6);
+}
+
 static long syscall_perf_event_open(struct perf_event_attr *attr, pid_t tid) {
     return syscall(__NR_perf_event_open, attr, tid, -1, -1, 0);
 }
@@ -45,6 +119,10 @@ Java_com_termux_terminal_ProcCpu_processCpuNanosNative(JNIEnv *env, jclass clazz
 JNIEXPORT jlongArray JNICALL
 Java_com_termux_terminal_RunMetrics_beginInstructionsNative(JNIEnv *env, jclass clazz) {
     (void) clazz;
+    int request_fd = -1, response_fd = -1;
+    if (supervisor_fds(&request_fd, &response_fd) != 0) {
+        return supervised_call(env, PERF_REQ_BEGIN, JNI_TRUE);
+    }
     DIR *dir = opendir("/proc/self/task");
     if (dir == NULL) {
         jlong values[3] = {0, errno, 0};
@@ -126,6 +204,10 @@ Java_com_termux_terminal_RunMetrics_beginInstructionsNative(JNIEnv *env, jclass 
 JNIEXPORT jlongArray JNICALL
 Java_com_termux_terminal_RunMetrics_endInstructionsNative(JNIEnv *env, jclass clazz, jlong handle) {
     (void) clazz;
+    int request_fd = -1, response_fd = -1;
+    if (supervisor_fds(&request_fd, &response_fd) != 0) {
+        return supervised_call(env, PERF_REQ_END, JNI_FALSE);
+    }
     perf_session *session = (perf_session *) (intptr_t) handle;
     if (session == NULL) {
         jlong values[3] = {-1, EINVAL, 0};

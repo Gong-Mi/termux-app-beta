@@ -47,7 +47,7 @@ def validate_launch_record(rec, artifact_root=None, check_files=True):
         raise ValueError('dalvik-cache is not isolated beneath this run ANDROID_DATA')
     if rec['tmpdir'] != rec['java_io_tmpdir']:
         raise ValueError('TMPDIR and java.io.tmpdir differ')
-    argv = rec['argv']
+    argv = rec.get('art_argv', rec['argv'])
     try:
         cp_index = argv.index('-cp')
         classpath = argv[cp_index + 1]
@@ -105,15 +105,33 @@ def verify(entries, check_files=True, artifact_root=None):
     cache = [e for e in entries if e.get('kind') == 'cache']
     metas = [e for e in entries if e.get('kind') == 'meta']
     canaries = [e for e in entries if e.get('kind') == 'canary']
+    self_checks = [e for e in entries if e.get('kind') == 'self_check']
     if len(metas) != 1 or not bench or len(cache) != 1 or len(canaries) != 1:
         raise ValueError('missing/duplicate measurement completion, canary, bench, or cache record')
     header = metas[0].get('meta', {})
     canary = canaries[0].get('run', {})
     if canary.get('rc') != 0 or canary.get('uid') != header.get('uid'):
         raise ValueError('same-UID ART startup canary did not pass')
-    launch_records = [canary] + [item.get('run', {}) for item in bench + cache]
+    launch_records = [canary] + [item.get('run', {}) for item in self_checks + bench + cache]
     for launch in launch_records:
         validate_launch_record(launch, artifact_root=artifact_root, check_files=check_files)
+    backend = header.get('instruction_backend', 'direct')
+    for launch in launch_records:
+        supervisor = launch.get('root_supervisor')
+        if backend != 'root-supervisor':
+            if supervisor is not None:
+                raise ValueError('direct measurement contains root supervisor residue')
+            continue
+        if not isinstance(supervisor, dict):
+            raise ValueError('root measurement is missing an actual supervisor receipt')
+        if (supervisor.get('child_uid') != header.get('uid') or
+                supervisor.get('child_gid') != header.get('uid') or
+                supervisor.get('no_new_privs') != 1 or supervisor.get('cap_eff') != 0 or
+                supervisor.get('cpu') != header.get('perf_cpu') or
+                supervisor.get('affinity_locked') is not True or
+                supervisor.get('timed_out') is not False or
+                supervisor.get('protocol_error') != 0 or launch.get('cleanup_rc') != 0):
+            raise ValueError('supervisor identity, CPU, timeout, or cleanup contract failed')
     if len({launch['runtime_dir'] for launch in launch_records}) != len(launch_records):
         raise ValueError('ART runs share runtime isolation directories')
     if len({launch['android_data'] for launch in launch_records}) != len(launch_records):
@@ -224,6 +242,9 @@ def verify(entries, check_files=True, artifact_root=None):
     result = {
         'status':'COMPLETE_MEASURED', 'source_ref':header['rev_resolved'],
         'uid':header.get('uid'), 'perf_event_paranoid':header.get('perf_event_paranoid'),
+        'instruction_backend':backend, 'perf_cpu':header.get('perf_cpu'),
+        'supervisor_selinux_contexts':sorted({launch['root_supervisor'].get('selinux_context')
+                                              for launch in launch_records if launch.get('root_supervisor')}),
         'workload_sha256':header['workload_sha256'], 'workload_bytes_each_run':header['workload_bytes'],
         'jit':header['jit'], 'runs':len(raw), 'blocks':len(blocks),
         'comparison':'current direct parser vs current worker pipeline, NOT an optimization speedup',
@@ -255,7 +276,10 @@ def verify(entries, check_files=True, artifact_root=None):
                   'B timing includes producer/consumer/GC and bounded stop/join, not only parser',
                   'four independent ABBA blocks when default parent batch is used; CI remains sample-limited',
                   'cache timings are single-pass wall values; only row identity/copy counts are deterministic',
-                  'instructions are user-only perf_event_open counters summed over /proc/self/task threads present at interval start; later-created threads are not included',
+                  ('direct user-only perf_event_open counters summed over /proc/self/task threads present at interval start; later-created threads are not included'
+                   if backend != 'root-supervisor' else
+                   'root-only supervisor opens user-only counters for the app UID ART threads; CPU affinity is pinned and locked, zero counts and observed drift are rejected'),
+                  'root-supervised UID drops do not restore the installed app SELinux domain; this is a controlled measurement environment, not production identity equivalence',
                   'VmHWM is process-level; clear_refs reset is best effort, so when reset fails the value includes pre-interval high-water memory',
                   'ART heap allocation/GC counters are VMDebug runtime stats and depend on ART configuration',
                   'no real PTY, UI, GPU or present evidence']}

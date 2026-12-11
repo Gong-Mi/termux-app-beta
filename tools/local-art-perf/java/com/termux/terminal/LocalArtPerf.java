@@ -13,9 +13,10 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
 
 /**
- * Local (bare ART, non-root) cache/throughput harness for the Termux beta
- * terminal pipeline. All measured classes are the production sources frozen at
- * the baseline commit; this file only drives them.
+ * Local bare-ART cache/throughput harness for the Termux beta terminal
+ * pipeline. All measured classes are the production sources frozen at the
+ * baseline commit; this file only drives them. An optional root-only native
+ * supervisor brokers instruction counters while ART runs as the app UID.
  *
  * <p>Layers:
  * <ul>

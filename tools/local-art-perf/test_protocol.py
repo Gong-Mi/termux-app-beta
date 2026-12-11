@@ -17,6 +17,8 @@ class Gates(unittest.TestCase):
                 'instructions_status': 'available', 'instructions_count': 123456,
                 'instructions_open_errno': 0, 'instructions_read_errno': 0,
                 'instructions_thread_count': 3,
+                'instructions_backend': 'direct',
+                'instructions_affinity_checks': 0, 'instructions_affinity_failures': 0,
                 'page_faults_status': 'available', 'minor_page_faults': 2, 'major_page_faults': 0,
                 'vmhwm_status': 'available', 'vmhwm_kb': 5000, 'vmhwm_start_kb': 4800, 'vmhwm_reset': True,
                 'java_heap_status': 'available', 'java_heap_allocated_bytes': 4096, 'java_gc_count': 0,
@@ -107,6 +109,36 @@ class Gates(unittest.TestCase):
         rec['result']['instructions_status']='unavailable'
         rec['result']['instructions_open_errno']=13
         with self.assertRaises(ValueError): self.check_bench(rec)
+
+    def test_root_supervisor_positive(self):
+        rec = self.bench()
+        rec['result'].update({'instructions_backend': 'root-supervisor',
+                              'instructions_affinity_checks': 4})
+        rec['root_supervisor'] = {'child_uid': 10123, 'child_gid': 10123,
+                                  'no_new_privs': 1, 'cap_eff': 0, 'cpu': 0,
+                                  'affinity_locked': True}
+        self.check_bench(rec)
+
+    def test_root_supervisor_rejects_uid_mismatch(self):
+        rec = self.bench()
+        rec['result'].update({'instructions_backend': 'root-supervisor',
+                              'instructions_affinity_checks': 4})
+        rec['root_supervisor'] = {'child_uid': 10124, 'child_gid': 10123,
+                                  'no_new_privs': 1, 'cap_eff': 0, 'cpu': 0,
+                                  'affinity_locked': True}
+        with self.assertRaises(ValueError):
+            self.check_bench(rec)
+
+    def test_root_supervisor_rejects_affinity_drift(self):
+        rec = self.bench()
+        rec['result'].update({'instructions_backend': 'root-supervisor',
+                              'instructions_affinity_checks': 4,
+                              'instructions_affinity_failures': 1})
+        rec['root_supervisor'] = {'child_uid': 10123, 'child_gid': 10123,
+                                  'no_new_privs': 1, 'cap_eff': 0, 'cpu': 0,
+                                  'affinity_locked': True}
+        with self.assertRaises(ValueError):
+            self.check_bench(rec)
 
     def test_cache_positive(self):
         runner.validate_cache(self.cache())

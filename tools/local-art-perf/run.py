@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local (bare ART, non-root) cache/throughput harness for the Termux beta terminal pipeline.
+"""Bare-ART cache/throughput harness with an optional root-only perf supervisor.
 
 What it does
 ------------
@@ -8,9 +8,9 @@ What it does
    tree), compiles them with javac --release 8, dexes with D8 (min-api 26).
 2. Builds a tiny JNI helper for clock_gettime(CLOCK_PROCESS_CPUTIME_ID).
 3. Generates a deterministic workload file (fixed bytes + SHA-256).
-4. Runs the harness on the bare ART runtime (/apex/com.android.art/bin/dalvikvm64,
-   non-root) with an exclusive ANDROID_DATA / TMPDIR, passing environment only
-   to the child process.
+4. Runs the harness on the bare ART runtime (/apex/com.android.art/bin/dalvikvm64)
+   as the calling app UID, with an exclusive ANDROID_DATA / TMPDIR. Optional
+   root mode only brokers hardware counters through a native supervisor.
 
 Modes (all serial, never two performance paths at once)
 -------------------------------------------------------
@@ -315,6 +315,15 @@ def build(args):
     # Current ART refuses System.load() for writable files, same as the DEX input above.
     os.chmod(so, 0o444)
 
+    supervisor_src = os.path.join(HERE, "jni", "root_perf_supervisor.c")
+    supervisor = os.path.join(lib_dir, "root_perf_supervisor")
+    cmd = list(clang_cmd) + ["-O2", "-Wall", "-Wextra", "-Werror", "-o", supervisor, supervisor_src]
+    rc, out, err, secs = run(cmd)
+    print("BUILD\troot-perf-supervisor\trc=%d\tsecs=%.2f\tpath=%s" % (rc, secs, supervisor))
+    if rc != 0:
+        sys.stderr.write(err[-4000:])
+        raise SystemExit("root perf supervisor build failed")
+
     with open(os.path.join(build_dir, "build.json"), "w") as f:
         json.dump({"repo": args.repo, "rev": args.rev, "frozen_sources": frozen,
                    "android_jar": android_jar, "d8": d8_tool, "annotation_jar": annotation_jar,
@@ -322,6 +331,9 @@ def build(args):
                    "dex": dex, "dex_jar": jar, "dex_sha256": sha256(dex),
                    "canary_jar": canary_jar, "canary_dex_sha256": sha256(canary_dex),
                    "jni_so": so, "jni_so_sha256": sha256(so),
+                   "root_perf_supervisor": supervisor,
+                   "root_perf_supervisor_sha256": sha256(supervisor),
+                   "root_perf_supervisor_source_sha256": sha256(supervisor_src),
                    "frozen_source_sha256": {p: sha256(os.path.join(gen_dir, p)) for p in frozen},
                    "harness_source_sha256": {os.path.relpath(p, HERE): sha256(p) for p in java_sources + [canary_source]},
                    "jni_source_sha256": sha256(jni_src)}, f, indent=2)
@@ -413,6 +425,40 @@ def art_command(args, classpath, main_class, main_args, runtime_dir):
     return cmd
 
 
+def root_art_invocation(args, art_cmd, runtime_dir):
+    remote_dir = "/data/local/tmp/termux-art-perf-%d-%d" % (os.getpid(), args._launch_counter)
+    remote = remote_dir + "/root_perf_supervisor"
+    local = os.path.join(args.build_dir, "lib", "root_perf_supervisor")
+    env = art_env(runtime_dir)
+    env["HOME"] = os.path.join(runtime_dir, "tmp")
+    prefix = ("/system/bin/mkdir -m 755 %s && /system/bin/toybox cp %s %s && "
+              "/system/bin/chmod 755 %s && " %
+              (shlex.quote(remote_dir), shlex.quote(local), shlex.quote(remote), shlex.quote(remote)))
+    command = [shlex.quote(remote), "--uid", str(os.getuid()), "--cpu", str(args.perf_cpu),
+               "--timeout", str(max(2, args.timeout - 5))]
+    for key in ("ANDROID_DATA", "ANDROID_ROOT", "ANDROID_ART_ROOT", "ANDROID_I18N_ROOT",
+                "ANDROID_TZDATA_ROOT", "TMPDIR", "HOME"):
+        command += ["--env", shlex.quote(key + "=" + env[key])]
+    command.append("--")
+    command += [shlex.quote(x) for x in art_cmd]
+    shell = prefix + " ".join(command)
+    return ["su", "-c", shell], remote_dir
+
+
+def parse_root_supervisor(stdout):
+    records = [line.split("\t", 1)[1] for line in stdout.splitlines()
+               if line.startswith("ROOT_PERF_SUPERVISOR\t")]
+    if len(records) != 1:
+        raise ValueError("root ART launch did not emit exactly one supervisor identity receipt")
+    return json.loads(records[0])
+
+
+def cleanup_root_supervisor(remote_dir):
+    remote = remote_dir + "/root_perf_supervisor"
+    return run(["su", "-c", "/system/bin/rm -f %s; /system/bin/rmdir %s" %
+                (shlex.quote(remote), shlex.quote(remote_dir))], timeout=30)
+
+
 def read_json_receipt(path):
     try:
         with open(path, encoding="utf-8") as f:
@@ -437,18 +483,29 @@ def run_art(args, build_dir, harness_args, timeout):
     cmd = art_command(args, os.path.join(build_dir, "classes.jar"),
                       "com.termux.terminal.LocalArtPerf",
                       list(harness_args) + ["perfParanoid=" + paranoid_arg, "receipt=" + receipt], runtime_dir)
-    rc, out, err, secs = run(cmd, timeout=timeout, env=art_env(runtime_dir))
+    art_argv = list(cmd)
+    remote_dir = None
+    if args.root_perf:
+        cmd, remote_dir = root_art_invocation(args, cmd, runtime_dir)
+    try:
+        rc, out, err, secs = run(cmd, timeout=timeout, env=art_env(runtime_dir))
+    finally:
+        cleanup_rc = 0 if remote_dir is None else cleanup_root_supervisor(remote_dir)[0]
     result, result_count = read_json_receipt(receipt)
     android_data = os.path.join(runtime_dir, "ANDROID_DATA")
     dalvik_cache = os.path.join(android_data, "dalvik-cache")
     tmpdir = os.path.join(runtime_dir, "tmp")
-    return {"rc": rc, "secs": secs, "result": result, "result_count": result_count,
-            "stdout": out.splitlines(), "stdout_raw": out, "stderr_raw": err,
-            "stderr_tail": err.strip()[-2000:], "argv": cmd, "receipt_path": receipt,
-            "runtime_dir": runtime_dir, "android_data": android_data, "dalvik_cache": dalvik_cache,
-            "tmpdir": tmpdir, "java_io_tmpdir": tmpdir, "ld_preload_inherited": False,
-            "uid": os.getuid(),
-            "perf_event_paranoid": result.get("perf_event_paranoid") if isinstance(result, dict) else None}
+    rec = {"rc": rc, "secs": secs, "result": result, "result_count": result_count,
+           "stdout": out.splitlines(), "stdout_raw": out, "stderr_raw": err,
+           "stderr_tail": err.strip()[-2000:], "argv": cmd, "art_argv": art_argv,
+           "receipt_path": receipt,
+           "runtime_dir": runtime_dir, "android_data": android_data, "dalvik_cache": dalvik_cache,
+           "tmpdir": tmpdir, "java_io_tmpdir": tmpdir, "ld_preload_inherited": False,
+           "uid": os.getuid(), "cleanup_rc": cleanup_rc,
+           "perf_event_paranoid": result.get("perf_event_paranoid") if isinstance(result, dict) else None}
+    if args.root_perf:
+        rec["root_supervisor"] = parse_root_supervisor(out)
+    return rec
 
 
 def run_canary(args, build_dir):
@@ -457,7 +514,14 @@ def run_canary(args, build_dir):
     receipt = os.path.join(receipt_dir, "canary-%04d.txt" % (args._launch_counter - 1))
     cmd = art_command(args, os.path.join(build_dir, "canary.jar"),
                       "com.termux.terminal.ArtCanary", ["receipt=" + receipt], runtime_dir)
-    rc, out, err, secs = run(cmd, timeout=args.timeout, env=art_env(runtime_dir))
+    art_argv = list(cmd)
+    remote_dir = None
+    if args.root_perf:
+        cmd, remote_dir = root_art_invocation(args, cmd, runtime_dir)
+    try:
+        rc, out, err, secs = run(cmd, timeout=args.timeout, env=art_env(runtime_dir))
+    finally:
+        cleanup_rc = 0 if remote_dir is None else cleanup_root_supervisor(remote_dir)[0]
     try:
         with open(receipt, encoding="utf-8") as f:
             text = f.read()
@@ -468,12 +532,16 @@ def run_canary(args, build_dir):
                          % (rc, receipt, err.strip()[-800:]))
     android_data = os.path.join(runtime_dir, "ANDROID_DATA")
     tmpdir = os.path.join(runtime_dir, "tmp")
-    return {"rc": rc, "secs": secs, "receipt_path": receipt, "receipt": text,
-            "stdout_raw": out, "stderr_raw": err, "argv": cmd,
-            "runtime_dir": runtime_dir, "android_data": android_data,
-            "dalvik_cache": os.path.join(android_data, "dalvik-cache"),
-            "tmpdir": tmpdir, "java_io_tmpdir": tmpdir, "ld_preload_inherited": False,
-            "uid": os.getuid(), "perf_event_paranoid": read_perf_event_paranoid()}
+    rec = {"rc": rc, "secs": secs, "receipt_path": receipt, "receipt": text,
+           "stdout_raw": out, "stderr_raw": err, "argv": cmd, "art_argv": art_argv,
+           "runtime_dir": runtime_dir, "android_data": android_data,
+           "dalvik_cache": os.path.join(android_data, "dalvik-cache"),
+           "tmpdir": tmpdir, "java_io_tmpdir": tmpdir, "ld_preload_inherited": False,
+           "uid": os.getuid(), "cleanup_rc": cleanup_rc,
+           "perf_event_paranoid": read_perf_event_paranoid()}
+    if args.root_perf:
+        rec["root_supervisor"] = parse_root_supervisor(out)
+    return rec
 
 
 def read_perf_event_paranoid():
@@ -500,6 +568,7 @@ def validate_measurement_metrics(rec, result):
     required = (
         "uid", "perf_event_paranoid", "instructions_status", "instructions_count",
         "instructions_open_errno", "instructions_read_errno", "instructions_thread_count",
+        "instructions_backend", "instructions_affinity_checks", "instructions_affinity_failures",
         "page_faults_status", "minor_page_faults", "major_page_faults",
         "vmhwm_status", "vmhwm_kb", "vmhwm_start_kb", "vmhwm_reset",
         "java_heap_status", "java_heap_allocated_bytes", "java_gc_count", "java_heap_error",
@@ -530,6 +599,31 @@ def validate_measurement_metrics(rec, result):
             raise ValueError("unavailable instruction counter lacks a named error")
     else:
         raise ValueError("unknown instructions_status")
+
+    backend = result["instructions_backend"]
+    checks = result["instructions_affinity_checks"]
+    failures = result["instructions_affinity_failures"]
+    if not _integer(checks) or checks < 0 or not _integer(failures) or failures < 0:
+        raise ValueError("invalid instruction affinity accounting")
+    if backend == "direct":
+        if checks != 0 or failures != 0 or "root_supervisor" in rec:
+            raise ValueError("direct instruction record has supervisor/affinity residue")
+    elif backend == "root-supervisor":
+        supervisor = rec.get("root_supervisor")
+        if not isinstance(supervisor, dict):
+            raise ValueError("root-supervisor record lacks actual launch identity")
+        if (supervisor.get("child_uid") != result["uid"] or
+                supervisor.get("child_gid") != result["uid"] or
+                supervisor.get("no_new_privs") != 1 or supervisor.get("cap_eff") != 0 or
+                not _integer(supervisor.get("cpu")) or supervisor["cpu"] < 0 or
+                supervisor.get("affinity_locked") is not True):
+            raise ValueError("root supervisor did not preserve the app UID/capability/CPU contract")
+        if failures != 0:
+            raise ValueError("instruction counters observed CPU affinity drift")
+        if status == "available" and checks <= 0:
+            raise ValueError("available supervised instructions lack affinity checks")
+    else:
+        raise ValueError("unknown instructions_backend")
 
     if result["page_faults_status"] == "available":
         if not all(_integer(result[k]) and result[k] >= 0 for k in ("minor_page_faults", "major_page_faults")):
@@ -759,6 +853,10 @@ def main():
     ap.add_argument("--rows", type=int, default=24)
     ap.add_argument("--transcript-rows", type=int, default=2000)
     ap.add_argument("--jit", action="store_true", help="enable JIT (default: -Xusejit:false)")
+    ap.add_argument("--root-perf", action="store_true",
+                    help="use a root-only counter supervisor; ART still execs as the calling app UID")
+    ap.add_argument("--perf-cpu", type=int, default=None,
+                    help="CPU shared by supervisor and all measured threads; required with --root-perf")
     ap.add_argument("--blocks", type=int, default=1, help="ABBA+AA blocks for --mode measure")
     ap.add_argument("--timeout", type=int, default=180, help="per-ART-process timeout seconds")
     ap.add_argument("--self-check-runs", type=int, default=7, help="independent ART invocations for the known-loop instruction calibration")
@@ -772,6 +870,12 @@ def main():
         raise SystemExit("blocks and byte lengths must be positive")
     if args.self_check_runs < 3 or args.self_check_iterations < 1:
         raise SystemExit("self-check requires at least 3 runs and positive iterations")
+    if args.root_perf and args.perf_cpu is None:
+        raise SystemExit("--root-perf requires an explicit --perf-cpu selected on this device")
+    if not args.root_perf and args.perf_cpu is not None:
+        raise SystemExit("--perf-cpu is only meaningful with --root-perf")
+    if args.perf_cpu is not None and args.perf_cpu < 0:
+        raise SystemExit("--perf-cpu must be nonnegative")
     args._launch_counter = 0
     rev_requested = args.rev
     rev_resolved = git(args.repo, "rev-parse", "--verify", args.rev + "^{commit}").strip()
@@ -800,6 +904,8 @@ def main():
         "rev_resolved": rev_resolved,
         "art": DALVIKVM,
         "uid": os.getuid(),
+        "instruction_backend": "root-supervisor" if args.root_perf else "direct",
+        "perf_cpu": args.perf_cpu,
         "perf_event_paranoid": read_perf_event_paranoid(),
         "classpath_container": "JAR ZIP containing classes.dex",
         "art_args": ("-Xusejit:false " if not args.jit else "") + "-Xnoimage-dex2oat -Xallowinmemorycompilation",

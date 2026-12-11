@@ -23,6 +23,9 @@ final class RunMetrics {
         long instructionsOpenErrno;
         long instructionsReadErrno;
         long instructionsThreads;
+        String instructionsBackend = "direct";
+        long instructionsAffinityChecks;
+        long instructionsAffinityFailures;
         long perfEventParanoid = UNAVAILABLE;
         long minorStart = -1;
         long majorStart = -1;
@@ -69,6 +72,7 @@ final class RunMetrics {
                 s.handle = perf[0];
                 s.instructionsOpenErrno = perf[1];
                 s.instructionsThreads = perf[2];
+                if (perf.length >= 4 && perf[3] == 1) s.instructionsBackend = "root-supervisor";
                 s.instructionsAvailable = s.handle != 0 && s.instructionsOpenErrno == 0;
             } else {
                 s.instructionsOpenErrno = -1;
@@ -86,6 +90,10 @@ final class RunMetrics {
                 s.instructions = perf[0];
                 s.instructionsReadErrno = perf[1];
                 s.instructionsThreads = perf[2];
+                if (perf.length >= 6) {
+                    s.instructionsAffinityChecks = perf[4];
+                    s.instructionsAffinityFailures = perf[5];
+                }
                 s.instructionsAvailable = s.instructions >= 0 && s.instructionsReadErrno == 0;
             } else {
                 s.instructionsAvailable = false;
@@ -135,6 +143,9 @@ final class RunMetrics {
         number(b, "instructions_open_errno", s.instructionsOpenErrno).append(',');
         number(b, "instructions_read_errno", s.instructionsReadErrno).append(',');
         number(b, "instructions_thread_count", s.instructionsThreads).append(',');
+        string(b, "instructions_backend", s.instructionsBackend).append(',');
+        number(b, "instructions_affinity_checks", s.instructionsAffinityChecks).append(',');
+        number(b, "instructions_affinity_failures", s.instructionsAffinityFailures).append(',');
         string(b, "page_faults_status", s.pageFaultsAvailable ? "available" : "unavailable").append(',');
         nullableNumber(b, "minor_page_faults", s.pageFaultsAvailable ? s.minorFaults : -1).append(',');
         nullableNumber(b, "major_page_faults", s.pageFaultsAvailable ? s.majorFaults : -1).append(',');

@@ -1,6 +1,6 @@
 # 本地 ART：缓存效率与吞吐
 
-不安装 APK、不启停当前 App、不用 root。使用固定 Git 提交的真实 terminal-emulator 与 mailbox 源码；输出目录默认取 `$TMPDIR`，未设置时为 `$HOME/.cache/termux-harness`，可用 `TERMUX_ART_PERF_OUTPUT_DIR` 覆盖。每次启动创建新的证据目录；显式 `--build-dir` 必须为空或不存在，不覆盖旧证据。
+不安装 APK、不启停当前 App。默认不用 root；需要硬件指令计数时可选 root-only 计数监管器，ART 仍以调用方 app UID 执行。使用固定 Git 提交的真实 terminal-emulator 与 mailbox 源码；输出目录默认取 `$TMPDIR`，未设置时为 `$HOME/.cache/termux-harness`，可用 `TERMUX_ART_PERF_OUTPUT_DIR` 覆盖。每次启动创建新的证据目录；显式 `--build-dir` 必须为空或不存在，不覆盖旧证据。
 
 ## 运行
 
@@ -8,6 +8,12 @@
     python3 tools/local-art-perf/run.py --mode measure --blocks 4
     python3 tools/local-art-perf/parse.py <输出目录中的runs-*.jsonl> --json <summary.json>
     python3 tools/local-art-perf/verify.py <实际单个JSONL路径> --self-test --json <新收据路径>
+
+需要硬件指令计数时显式选择监管模式与 CPU：
+
+    python3 tools/local-art-perf/run.py --mode calibrate --root-perf --perf-cpu 0
+
+`--root-perf` 必须同时显式给 `--perf-cpu`；0 只是本机已实测的可用选择，不是跨设备默认值。先用已知循环校准确认目标 CPU 的计数非零且稳定，再做正式测量。
 
 校准在 A/B/C 功能校验之外，独立启动 7 个 ART 进程；每次运行同一百万次已知循环，比较 instructions 与进程 CPU 时间离散度（CV 和 range/median）。JSONL 保存每个校准回执及汇总。正式测量默认四个 ABBA+AA block、24 个 A/B 进程加一个 C 进程。
 
@@ -44,6 +50,16 @@ ART 使用显式 bootclasspath、只读 JAR、`-Xallowinmemorycompilation`、默
 指令数来自 Linux `perf_event_open` 的 `PERF_TYPE_HARDWARE / PERF_COUNT_HW_INSTRUCTIONS`，属性设置 `exclude_kernel=1`、`exclude_hv=1`，只统计用户态。helper 在 measured interval 开始时枚举 `/proc/self/task`，逐线程打开一个计数器并求和；选择此法而非 `inherit` 是因为每个线程的 FD 都可直接读取，且 B 的 parser worker 与 consumer 在计数开始前已启动、因此会被纳入。局限：采样点之后新建的线程不会补计；线程在打开时恰好退出会跳过；若任一活动线程计数器打不开或读取失败，则该次指令数整体标为 unavailable，不以 CPU 时间或其他数据代替。
 
 每次 JSONL 记录 `instructions_status/count`、线程计数、errno 和当时 `perf_event_paranoid`。设备设置可能不同；打开失败时保留状态与权限值。该 sysctl 不是唯一门：Android `security.perf_harden`、SELinux/厂商策略或缺失 PMU 仍可能拒绝事件；真实 `perf_event_open` 成功与否才是本次可用性的判据。装置不修改系统安全属性，也不改用 simpleperf 输出冒充被测计数。`--mode calibrate` 以 7 个独立 ART 进程各运行一百万次确定性小循环，给出 instructions 与 `CLOCK_PROCESS_CPUTIME_ID` 的 CV、范围/中位数。CV ≤2% 才标记指令自检稳定；计数器不可用或超阈值时校准不宣称其稳定。正式门不会为 unavailable 指令数计算 worker/direct 比值或下结论。
+
+### root-only 计数监管器
+
+`--root-perf --perf-cpu N` 下，普通 app 进程仍负责构建和保存全部输出。每次 ART 启动把同一个原生监管器临时复制到 `/data/local/tmp/termux-art-perf-<pid>-<launch>/`，结束后删除；监管器不写结果文件。
+
+监管器先钉住指定 CPU，再 fork。业务子进程在 exec ART 前设置目标 UID/GID、清除 capability、设 `no_new_privs`、关闭非必要继承 FD，并以 seccomp 让后续 `sched_setaffinity` 返回 EPERM。随后 root 只通过两条继承管道接收 BEGIN/END，在测量区间枚举 `/proc/<art-pid>/task`，替 app UID 的线程打开和读取计数器。计数为零、身份不符、CPU 漂移、协议错误、超时或清理失败均拒收，不用 CPU 时间代替。
+
+正式 JSONL 另外保存 `instructions_backend`、`instructions_affinity_checks/failures`、实际 ART argv、监管器返回的 UID/GID、CapEff、no_new_privs、CPU、SELinux context、pid/starttime、超时与清理状态。`affinity_locked=true` 只表示本轮子进程被禁止改变亲和性；它不是 gapless 的外部调度证明。
+
+本机通用 `PERF_COUNT_HW_INSTRUCTIONS` 在 CPU 0 上实测可用，在 CPU 4 和 7 上持续为零，因此 CPU 必须实测选择。root 启动再降 UID 后 SELinux 仍为 `u:r:magisk:s0`，不是已安装 App 的 `untrusted_app` 域；本模式只证明 UID/GID、capability、no_new_privs、文件属主与 CPU 口径，不声称 App 域或生产环境等价。
 
 ## 内存、缺页与 GC
 
