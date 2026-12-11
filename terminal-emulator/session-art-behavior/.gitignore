@@ -1,0 +1,7 @@
+/.work/
+/build/
+*.class
+*.dex
+*.jar
+*.so
+*.log
