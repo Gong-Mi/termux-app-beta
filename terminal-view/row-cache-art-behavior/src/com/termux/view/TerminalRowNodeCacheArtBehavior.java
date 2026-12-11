@@ -111,6 +111,27 @@ public final class TerminalRowNodeCacheArtBehavior {
         printPass("unchanged identity and projection", result, "row identity=4/4; cursor/selection projection unchanged");
         previous = current;
 
+        // A viewport scroll reuses the same immutable row objects at shifted indices.
+        // The per-row cache must shift with the viewport instead of re-recording all
+        // visible rows; only the newly exposed row is recorded.
+        append(emulator, "ROW44444\r\n");
+        current = capture(emulator, previous.screen, -1, -1, -1, -1);
+        result = render(renderer, current, INITIAL_CANVAS_WIDTH);
+        assertFull("scroll baseline", renderer, current, result);
+        previous = current;
+
+        current = captureAt(emulator, -1, previous.screen, -1, -1, -1, -1);
+        result = render(renderer, current, INITIAL_CANVAS_WIDTH);
+        assertScroll("scroll back one row", renderer, previous, current, result, 1);
+        printPass("scroll back one row", result, "recordedRows=[new transcript row]; other 3 rows reused");
+        previous = current;
+
+        current = captureAt(emulator, 0, previous.screen, -1, -1, -1, -1);
+        result = render(renderer, current, INITIAL_CANVAS_WIDTH);
+        assertScroll("scroll forward one row", renderer, previous, current, result, 1);
+        printPass("scroll forward one row", result, "recordedRows=[new bottom row]; other 3 rows reused");
+        previous = current;
+
         // Change only screen row 1 through the real emulator parser. Snapshot capture
         // receives the dirty journal and reuses the other immutable TerminalRenderRows.
         append(emulator, "\033[2;1HZ");
@@ -311,10 +332,17 @@ public final class TerminalRowNodeCacheArtBehavior {
     private static TerminalRenderFrame capture(TerminalEmulator emulator, TerminalScreenSnapshot previousScreen,
                                                int selectionX1, int selectionY1,
                                                int selectionX2, int selectionY2) {
+        return captureAt(emulator, 0, previousScreen, selectionX1, selectionY1, selectionX2, selectionY2);
+    }
+
+    private static TerminalRenderFrame captureAt(TerminalEmulator emulator, int topRow,
+                                                 TerminalScreenSnapshot previousScreen,
+                                                 int selectionX1, int selectionY1,
+                                                 int selectionX2, int selectionY2) {
         TerminalBuffer screen = emulator.getScreen();
         long[] dirtyRows = screen.getAndClearDirtyRowBits();
-        TerminalModelFrame model = new TerminalModelFrame(emulator, 0, dirtyRows, 0, previousScreen);
-        return new TerminalRenderFrame(model, 0, selectionX1, selectionY1, selectionX2, selectionY2);
+        TerminalModelFrame model = new TerminalModelFrame(emulator, topRow, dirtyRows, 0, previousScreen);
+        return new TerminalRenderFrame(model, selectionX1, selectionY1, selectionX2, selectionY2);
     }
 
     private static void append(TerminalEmulator emulator, String text) {
@@ -374,6 +402,20 @@ public final class TerminalRowNodeCacheArtBehavior {
             name + ": expected recorded=" + Arrays.toString(expectedRecordedRows) + " visited="
                 + expectedRecordedRows.length + " skipped=" + (rowCount - expectedRecordedRows.length)
                 + ", observed visited=" + result.metrics.visitedRows + " skipped=" + result.metrics.skippedRows);
+        assertCacheMatchesFrame(renderer, current, result, name);
+    }
+
+    private static void assertScroll(String name, TerminalRenderer renderer,
+                                     TerminalRenderFrame previous, TerminalRenderFrame current,
+                                     RenderResult result, int expectedRecordedRows) {
+        int rowCount = current.endRow - current.topRow;
+        require(previous != null && previous.topRow != current.topRow,
+            name + ": viewport did not move");
+        require(result.metrics.visitedRows == expectedRecordedRows
+                && result.metrics.skippedRows == rowCount - expectedRecordedRows,
+            name + ": expected recorded=" + expectedRecordedRows + " skipped="
+                + (rowCount - expectedRecordedRows) + ", observed visited="
+                + result.metrics.visitedRows + " skipped=" + result.metrics.skippedRows);
         assertCacheMatchesFrame(renderer, current, result, name);
     }
 

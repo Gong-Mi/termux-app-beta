@@ -38,6 +38,8 @@ final class TerminalRowNodeCache {
     private int mCursorColor;
     private int mCanvasWidth;
     private int mRowCount;
+    /** External row at cache index 0; shifts let a scrolled viewport reuse row nodes. */
+    private int mTopRow = Integer.MIN_VALUE;
 
     void prepareFrame(TerminalRenderFrame frame, int[] palette, int canvasWidth, int rowCount) {
         final int cursorColor = palette[TextStyle.COLOR_INDEX_CURSOR];
@@ -68,6 +70,57 @@ final class TerminalRowNodeCache {
             mCursorColor = cursorColor;
             mCanvasWidth = canvasWidth;
             mRowCount = rowCount;
+            mTopRow = frame.topRow;
+        } else if (frame.topRow != mTopRow) {
+            // A viewport scroll moves the same immutable row objects to new indices.
+            // Shift the per-index cache instead of invalidating every visible row;
+            // tryDrawCachedRow still checks the row identity and cursor/selection
+            // projection, so a shifted entry is only reused when it is really the
+            // same row at the same projection.
+            final int delta = frame.topRow - mTopRow;
+            if (Math.abs(delta) >= rowCount) {
+                Arrays.fill(mRows, 0, rowCount, null);
+            } else {
+                shiftRows(delta, rowCount);
+                shiftNodes(delta, rowCount);
+                shiftInts(mCursorCols, delta, rowCount);
+                shiftInts(mSelX1s, delta, rowCount);
+                shiftInts(mSelX2s, delta, rowCount);
+            }
+            mTopRow = frame.topRow;
+        }
+    }
+
+    private void shiftRows(int delta, int rowCount) {
+        if (delta > 0) {
+            System.arraycopy(mRows, delta, mRows, 0, rowCount - delta);
+            Arrays.fill(mRows, rowCount - delta, rowCount, null);
+        } else {
+            int shift = -delta;
+            System.arraycopy(mRows, 0, mRows, shift, rowCount - shift);
+            Arrays.fill(mRows, 0, shift, null);
+        }
+    }
+
+    private void shiftNodes(int delta, int rowCount) {
+        if (delta > 0) {
+            System.arraycopy(mNodes, delta, mNodes, 0, rowCount - delta);
+            Arrays.fill(mNodes, rowCount - delta, rowCount, null);
+        } else {
+            int shift = -delta;
+            System.arraycopy(mNodes, 0, mNodes, shift, rowCount - shift);
+            Arrays.fill(mNodes, 0, shift, null);
+        }
+    }
+
+    private static void shiftInts(int[] values, int delta, int rowCount) {
+        if (delta > 0) {
+            System.arraycopy(values, delta, values, 0, rowCount - delta);
+            Arrays.fill(values, rowCount - delta, rowCount, 0);
+        } else {
+            int shift = -delta;
+            System.arraycopy(values, 0, values, shift, rowCount - shift);
+            Arrays.fill(values, 0, shift, 0);
         }
     }
 
