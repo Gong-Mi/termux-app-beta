@@ -24,7 +24,8 @@ REPO = Path(__file__).resolve().parents[1]
 WORKFLOWS = REPO / ".github" / "workflows"
 sys.path.insert(0, str(WORKFLOWS))
 
-from perf_check_thresholds import BUDGETS, LINE_RE, TRACKED_BENCHMARKS  # noqa: E402
+from perf_check_thresholds import (  # noqa: E402
+    BUDGETS, LINE_RE, TRACKED_BENCHMARKS, UNBUDGETED, evaluate)
 
 PERF_CLASS = "com.termux.terminal.PerfBenchmarkTest"
 REPORT_DIR = Path("terminal-emulator") / "build" / "test-results" / "testDebugUnitTest"
@@ -69,7 +70,7 @@ class PerfBudgetGateTest(unittest.TestCase):
 
     def test_fixture_lines_match_the_real_timing_format(self):
         self.assertEqual(len(TRACKED_BENCHMARKS), 9)
-        self.assertEqual(len(BUDGETS), 4)
+        self.assertEqual(len(BUDGETS), 9)
         self.assertLessEqual(BUDGETS.keys(), TRACKED_BENCHMARKS)
         for name in TRACKED_BENCHMARKS:
             self.assertRegex(timing_line(name, 0.5), LINE_RE.pattern, name)
@@ -80,20 +81,19 @@ class PerfBudgetGateTest(unittest.TestCase):
         self.assertIn("PERF-OK", result.stdout)
         self.assertNotIn("PERF-REGRESSION", result.stderr)
 
-    def test_unbudgeted_tracked_benchmarks_are_info_only(self):
-        result = self.check([
-            timing_line(name, 0.01 if name in BUDGETS else 100.0)
-            for name in TRACKED_BENCHMARKS
-        ])
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("PERF-OK", result.stdout)
-        self.assertNotIn("PERF-REGRESSION", result.stderr)
-        for name in TRACKED_BENCHMARKS - BUDGETS.keys():
-            with self.subTest(name=name):
-                self.assertRegex(result.stdout, rf"INFO {name} .*\(no budget\)")
-        for name in BUDGETS:
-            with self.subTest(name=name):
-                self.assertIn(f"OK {name}", result.stdout)
+    def test_tracked_benchmark_without_a_budget_is_info_only(self):
+        # Every tracked benchmark has a budget today, so the INFO branch is
+        # exercised through evaluate() with a synthetic pair, not the CLI.
+        report, failed, missing = evaluate(
+            {"testPerfTruecolorSgrBurst": 100.0, "testPerfAsciiBurst": 0.01},
+            budgets={"testPerfAsciiBurst": 1.0},
+            tracked={"testPerfAsciiBurst", "testPerfTruecolorSgrBurst"})
+        self.assertEqual((failed, missing), ([], []))
+        self.assertTrue(any(line.startswith("INFO testPerfTruecolorSgrBurst")
+                            and line.endswith("(no budget)") for line in report))
+        self.assertTrue(any(line.startswith("OK testPerfAsciiBurst") for line in report))
+        # A new benchmark goes to UNBUDGETED until a CI measurement exists.
+        self.assertEqual(UNBUDGETED, frozenset())
 
     def test_over_budget_fails(self):
         lines = [timing_line(name, 0.01) for name in TRACKED_BENCHMARKS]
@@ -161,9 +161,9 @@ class PerfTimingExtractTest(unittest.TestCase):
         gate = run_script("perf_check_thresholds.py", "timing.txt", cwd=self.root)
         self.assertEqual(gate.returncode, 0, gate.stderr)
         self.assertIn("PERF-OK", gate.stdout)
-        for name in TRACKED_BENCHMARKS - BUDGETS.keys():
-            self.assertIn(f"INFO {name}", gate.stdout)
-            self.assertIn("(no budget)", gate.stdout)
+        for name in TRACKED_BENCHMARKS:
+            self.assertIn(f"OK {name}", gate.stdout)
+        self.assertNotIn("INFO", gate.stdout)
 
     def test_tracked_benchmark_without_a_junit_record_fails(self):
         missing = "testPerfTerminalRowSetCharCjk"

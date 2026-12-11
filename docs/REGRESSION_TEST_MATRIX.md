@@ -189,7 +189,7 @@ Evidence labels: **JVM** means pure JVM; **Robolectric** means Android framework
 | `termux-shared/local-socket-behavior` | `termux-shared` / bare ART host probe | Device-side C and ART probes check local-socket accept wakeup, JNI shutdown behavior, and the Java/native path boundary. |
 | `tools/local-art-perf` | `tools/local-art-perf` / bare ART host probe | Direct append, worker/mailbox consumption, and snapshot-cache capture are measured and checked against identity-bound ART receipts. |
 | `.github/workflows/verify_tests.py` | `.github/workflows` / CI gate | Required modules must have nonzero JUnit test counts and any reported failures/errors fail the job. |
-| `.github/workflows/perf_check_thresholds.py` | `.github/workflows` / CI gate | All nine tracked benchmarks must be present; only the four measured entries receive budgets and the other five are INFO-only. |
+| `.github/workflows/perf_check_thresholds.py` | `.github/workflows` / CI gate | All nine tracked benchmarks must be present and under budgets measured in perf run 48728950235; a missing record or an over-budget time fails the job. |
 | `.github/workflows/perf_extract_timing.py` | `.github/workflows` / CI gate | JUnit XML timings include every tracked benchmark and extraction fails on zero tests or a missing tracked record. |
 | `scripts/verify_pty_fd_ownership.py` | `scripts` / CI gate | Source assertions pin PTY descriptor ownership, nonblocking I/O, close ordering, child-exit observation, and native PID reservation. |
 | `scripts/verify_manifest_compat.py` | `scripts` / CI gate | Manifest permissions retain API-level bounds and the launcher activity remains in the `support_ui` dynamic feature only. |
