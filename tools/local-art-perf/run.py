@@ -48,12 +48,13 @@ import sys
 import time
 import tempfile
 import signal
+import shlex
+import statistics
+import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_DEFAULT = os.path.dirname(os.path.dirname(HERE))
 DEFAULT_REV = "HEAD"
-SCRATCH = os.path.join(os.path.expanduser("~"), ".hermes", "cache", "scratch", "termux-art-perf")
-DEFAULT_BUILD = os.path.join(SCRATCH, "build")
 DALVIKVM = "/apex/com.android.art/bin/dalvikvm64"
 BOOT_JARS = [
     "/apex/com.android.art/javalib/core-oj.jar",
@@ -117,13 +118,27 @@ def find_android_jar():
 
 
 def find_d8():
+    """Return either an explicit D8 command prefix or a D8 jar path."""
+    jar = os.environ.get("D8_JAR")
+    if jar:
+        jar = os.path.abspath(os.path.expanduser(jar))
+        if not os.path.isfile(jar):
+            raise SystemExit("D8_JAR does not name a file: " + jar)
+        return {"kind": "jar", "path": jar}
+    command = os.environ.get("D8")
+    if command:
+        prefix = shlex.split(command)
+        if not prefix or shutil.which(prefix[0]) is None:
+            raise SystemExit("D8 command is not executable: " + command)
+        return {"kind": "command", "prefix": prefix}
     sdk = os.environ.get("ANDROID_HOME") or os.path.join(os.path.expanduser("~"), "android-sdk")
-    builds = sorted(os.listdir(os.path.join(sdk, "build-tools")), reverse=True)
+    builds_root = os.path.join(sdk, "build-tools")
+    builds = sorted(os.listdir(builds_root), reverse=True)
     for b in builds:
-        jar = os.path.join(sdk, "build-tools", b, "lib", "d8.jar")
+        jar = os.path.join(builds_root, b, "lib", "d8.jar")
         if os.path.exists(jar):
-            return jar
-    raise SystemExit("d8.jar not found under %s/build-tools" % sdk)
+            return {"kind": "jar", "path": jar}
+    raise SystemExit("d8.jar not found under %s/build-tools (set D8 or D8_JAR)" % sdk)
 
 
 def find_annotation_jar():
@@ -138,16 +153,30 @@ def find_annotation_jar():
     return None
 
 
-def find_java_home():
+def find_java_home(javac_cmd=None):
     home = os.environ.get("JAVA_HOME")
     if home and os.path.exists(os.path.join(home, "include", "jni.h")):
-        return home
-    javac = shutil.which("javac")
-    if javac:
-        home = os.path.dirname(os.path.dirname(os.path.realpath(javac)))
-        if os.path.exists(os.path.join(home, "include", "jni.h")):
-            return home
-    raise SystemExit("JAVA_HOME with include/jni.h not found")
+        return os.path.abspath(os.path.expanduser(home))
+    if javac_cmd:
+        javac = shutil.which(javac_cmd[0])
+        if javac:
+            home = os.path.dirname(os.path.dirname(os.path.realpath(javac)))
+            if os.path.exists(os.path.join(home, "include", "jni.h")):
+                return home
+    raise SystemExit("JAVA_HOME with include/jni.h not found (set JAVA_HOME for the selected JDK)")
+
+
+def command_prefix(env_name, default, java_home=None):
+    configured = os.environ.get(env_name)
+    if configured:
+        prefix = shlex.split(configured)
+    elif java_home and os.path.isfile(os.path.join(java_home, "bin", default)):
+        prefix = [os.path.join(java_home, "bin", default)]
+    else:
+        prefix = [default]
+    if not prefix or shutil.which(prefix[0]) is None:
+        raise SystemExit("%s command is not executable: %s" % (env_name, configured or prefix))
+    return prefix
 
 
 def ensure_dir(path):
@@ -176,6 +205,19 @@ def extract_sources(repo, rev, gen_dir):
     return paths
 
 
+def dex_jar(dex_path, jar_path):
+    with zipfile.ZipFile(jar_path, "w", compression=zipfile.ZIP_STORED) as archive:
+        archive.write(dex_path, "classes.dex")
+    os.chmod(jar_path, 0o444)
+    return jar_path
+
+
+def d8_prefix(d8_tool, java_cmd):
+    if d8_tool["kind"] == "command":
+        return list(d8_tool["prefix"])
+    return list(java_cmd) + ["-cp", d8_tool["path"], "com.android.tools.r8.D8"]
+
+
 def build(args):
     build_dir = ensure_dir(args.build_dir)
     gen_dir = ensure_dir(os.path.join(build_dir, "gen"))
@@ -187,20 +229,24 @@ def build(args):
     ensure_dir(classes_dir)
 
     android_jar = find_android_jar()
-    d8_jar = find_d8()
+    d8_tool = find_d8()
     annotation_jar = find_annotation_jar()
-    java_home = find_java_home()
+    javac_cmd = command_prefix("JAVAC", "javac", os.environ.get("JAVA_HOME"))
+    java_home = find_java_home(javac_cmd)
+    javac_cmd = command_prefix("JAVAC", "javac", java_home)
+    java_cmd = command_prefix("JAVA", "java", java_home)
+    clang_cmd = command_prefix("CLANG", "clang")
 
     frozen = extract_sources(args.repo, args.rev, gen_dir)
     java_sources = []
     for dirpath, _, files in os.walk(os.path.join(HERE, "java")):
         for name in files:
-            if name.endswith(".java"):
+            if name.endswith(".java") and name != "ArtCanary.java":
                 java_sources.append(os.path.join(dirpath, name))
 
     cp = android_jar + (os.pathsep + annotation_jar if annotation_jar else "")
-    cmd = ["javac", "--release", "8", "-nowarn", "-Xlint:none", "-encoding", "UTF-8",
-           "-cp", cp, "-d", classes_dir]
+    cmd = list(javac_cmd) + ["--release", "8", "-nowarn", "-Xlint:none", "-encoding", "UTF-8",
+                             "-cp", cp, "-d", classes_dir]
     cmd += [os.path.join(gen_dir, p) for p in frozen]
     cmd += sorted(java_sources)
     rc, out, err, secs = run(cmd)
@@ -210,30 +256,57 @@ def build(args):
         sys.stderr.write(err[-4000:])
         raise SystemExit("javac failed")
 
+    canary_classes = ensure_dir(os.path.join(build_dir, "canary-classes"))
+    canary_dex_dir = ensure_dir(os.path.join(build_dir, "canary-dex"))
+    canary_source = os.path.join(HERE, "java", "com", "termux", "terminal", "ArtCanary.java")
+    canary_cmd = list(javac_cmd) + ["--release", "8", "-nowarn", "-Xlint:none", "-encoding", "UTF-8",
+                                   "-d", canary_classes, canary_source]
+    rc, out, err, secs = run(canary_cmd)
+    print("BUILD canary-javac rc=%d secs=%.2f" % (rc, secs))
+    if rc != 0:
+        sys.stderr.write(err[-4000:])
+        raise SystemExit("canary javac failed")
+
     class_files = []
     for dirpath, _, files in os.walk(classes_dir):
         for name in files:
             if name.endswith(".class"):
                 class_files.append(os.path.join(dirpath, name))
     class_files.sort()
-    dex_cmd = ["java", "-cp", d8_jar, "com.android.tools.r8.D8", "--min-api", "26",
-               "--lib", android_jar]
+    dex_cmd = d8_prefix(d8_tool, java_cmd) + ["--min-api", "26", "--lib", android_jar]
     if annotation_jar:
         dex_cmd += ["--lib", annotation_jar]
     dex_cmd += ["--output", dex_dir] + class_files
     rc, out, err, secs = run(dex_cmd)
-    print("BUILD\td8\trc=%d\tsecs=%.2f\tclasses=%d" % (rc, secs, len(class_files)))
+    print("BUILD d8 rc=%d secs=%.2f classes=%d tool=%s" % (rc, secs, len(class_files), d8_tool))
     if rc != 0:
         sys.stderr.write((err or out)[-4000:])
         raise SystemExit("d8 failed")
     dex = os.path.join(dex_dir, "classes.dex")
+    if not os.path.isfile(dex) or os.path.getsize(dex) == 0:
+        raise SystemExit("d8 returned without a nonempty classes.dex")
     os.chmod(dex, 0o444)
-    print("BUILD\tdex=%s\tbytes=%d\tsha256=%s" % (dex, os.path.getsize(dex), sha256(dex)[:16]))
+    jar = dex_jar(dex, os.path.join(build_dir, "classes.jar"))
+    print("BUILD dex=%s jar=%s bytes=%d sha256=%s" % (dex, jar, os.path.getsize(dex), sha256(dex)[:16]))
+
+    canary_class = os.path.join(canary_classes, "com", "termux", "terminal", "ArtCanary.class")
+    canary_d8_cmd = d8_prefix(d8_tool, java_cmd) + ["--min-api", "26", "--lib", android_jar,
+                                                    "--output", canary_dex_dir, canary_class]
+    rc, out, err, secs = run(canary_d8_cmd)
+    print("BUILD canary-d8 rc=%d secs=%.2f" % (rc, secs))
+    if rc != 0:
+        sys.stderr.write((err or out)[-4000:])
+        raise SystemExit("canary d8 failed")
+    canary_dex = os.path.join(canary_dex_dir, "classes.dex")
+    if not os.path.isfile(canary_dex) or os.path.getsize(canary_dex) == 0:
+        raise SystemExit("D8 returned without a nonempty canary classes.dex")
+    os.chmod(canary_dex, 0o444)
+    canary_jar = dex_jar(canary_dex, os.path.join(build_dir, "canary.jar"))
 
     jni_src = os.path.join(HERE, "jni", "art_cpu_clock.c")
     so = os.path.join(lib_dir, "libartcpuclock.so")
-    cmd = ["clang", "-shared", "-fPIC", "-O2", "-I", os.path.join(java_home, "include"),
-           "-I", os.path.join(java_home, "include", "linux"), "-o", so, jni_src]
+    cmd = list(clang_cmd) + ["-shared", "-fPIC", "-O2", "-I", os.path.join(java_home, "include"),
+                             "-I", os.path.join(java_home, "include", "linux"), "-o", so, jni_src]
     rc, out, err, secs = run(cmd)
     print("BUILD\tclang\trc=%d\tsecs=%.2f\tso=%s" % (rc, secs, so))
     if rc != 0:
@@ -244,11 +317,13 @@ def build(args):
 
     with open(os.path.join(build_dir, "build.json"), "w") as f:
         json.dump({"repo": args.repo, "rev": args.rev, "frozen_sources": frozen,
-                   "android_jar": android_jar, "d8_jar": d8_jar, "annotation_jar": annotation_jar,
-                   "java_home": java_home, "dex": dex, "dex_sha256": sha256(dex),
+                   "android_jar": android_jar, "d8": d8_tool, "annotation_jar": annotation_jar,
+                   "java_home": java_home, "javac": javac_cmd, "java": java_cmd, "clang": clang_cmd,
+                   "dex": dex, "dex_jar": jar, "dex_sha256": sha256(dex),
+                   "canary_jar": canary_jar, "canary_dex_sha256": sha256(canary_dex),
                    "jni_so": so, "jni_so_sha256": sha256(so),
                    "frozen_source_sha256": {p: sha256(os.path.join(gen_dir, p)) for p in frozen},
-                   "harness_source_sha256": {os.path.relpath(p, HERE): sha256(p) for p in java_sources},
+                   "harness_source_sha256": {os.path.relpath(p, HERE): sha256(p) for p in java_sources + [canary_source]},
                    "jni_source_sha256": sha256(jni_src)}, f, indent=2)
     return build_dir
 
@@ -298,55 +373,201 @@ def ensure_workload(build_dir, name, total_bytes, seed):
 
 # ------------------------------------------------------------------------- run
 
-def art_env(build_dir):
+def art_env(runtime_dir):
     env = {k: v for k, v in os.environ.items()
            if k not in ("LD_PRELOAD", "LD_LIBRARY_PATH", "BOOTCLASSPATH", "DEX2OATBOOTCLASSPATH", "CLASSPATH")}
+    android_data = os.path.join(runtime_dir, "ANDROID_DATA")
+    tmpdir = os.path.join(runtime_dir, "tmp")
+    ensure_dir(os.path.join(android_data, "dalvik-cache", "arm64"))
+    ensure_dir(tmpdir)
     env.update({
-        "ANDROID_DATA": os.path.join(build_dir, "artdata"),
+        "ANDROID_DATA": android_data,
         "ANDROID_ROOT": "/system",
         "ANDROID_ART_ROOT": "/apex/com.android.art",
         "ANDROID_I18N_ROOT": "/apex/com.android.i18n",
         "ANDROID_TZDATA_ROOT": "/apex/com.android.tzdata",
-        "TMPDIR": os.path.join(build_dir, "tmp"),
+        "TMPDIR": tmpdir,
     })
-    ensure_dir(os.path.join(build_dir, "artdata", "dalvik-cache"))
-    ensure_dir(os.path.join(build_dir, "tmp"))
     return env
 
 
-def run_art(args, build_dir, harness_args, timeout):
-    dex = os.path.join(build_dir, "dex", "classes.dex")
+def _run_art_stdout_legacy(*_args, **_kwargs):
+    raise RuntimeError("stdout-driven ART launch path is disabled; use receipt-based run_art")
+
+
+def next_runtime_dir(args, build_dir, name):
+    number = getattr(args, "_launch_counter", 0)
+    args._launch_counter = number + 1
+    runtime_dir = os.path.join(build_dir, "runtime", "%s-%04d" % (name, number))
+    os.makedirs(runtime_dir, exist_ok=False)
+    return runtime_dir
+
+
+def art_command(args, classpath, main_class, main_args, runtime_dir):
+    tmpdir = os.path.join(runtime_dir, "tmp")
     cmd = [DALVIKVM, "-Xnoimage-dex2oat", "-Xallowinmemorycompilation",
            "-Xbootclasspath:" + ":".join(BOOT_JARS),
-           "-Djava.io.tmpdir=" + os.path.join(build_dir, "tmp"), "-cp", dex,
-           "com.termux.terminal.LocalArtPerf"] + harness_args
+           "-Djava.io.tmpdir=" + tmpdir, "-cp", classpath, main_class] + list(main_args)
     if not args.jit:
         cmd.insert(1, "-Xusejit:false")
-    rc, out, err, secs = run(cmd, timeout=timeout, env=art_env(build_dir))
-    result = None
-    result_count = 0
-    non_json = []
-    for line in out.splitlines():
-        if line.startswith("RESULT_JSON\t"):
-            result = json.loads(line.split("\t", 1)[1])
-            result_count += 1
-        else:
-            non_json.append(line)
-    return {"rc": rc, "secs": secs, "result": result, "result_count": result_count, "stdout": non_json,
-            "stdout_raw": out, "stderr_raw": err,
-            "stderr_tail": err.strip()[-2000:], "argv": cmd}
+    return cmd
+
+
+def read_json_receipt(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None, 0
+    records = [line[len("RESULT_JSON\t"):] for line in lines if line.startswith("RESULT_JSON\t")]
+    if len(records) != 1:
+        return None, len(records)
+    try:
+        return json.loads(records[0]), 1
+    except json.JSONDecodeError:
+        return None, 1
+
+
+def run_art(args, build_dir, harness_args, timeout):
+    runtime_dir = next_runtime_dir(args, build_dir, "run")
+    receipt_dir = ensure_dir(os.path.join(build_dir, "receipts"))
+    receipt = os.path.join(receipt_dir, "run-%04d.txt" % (args._launch_counter - 1))
+    launch_paranoid = read_perf_event_paranoid()
+    paranoid_arg = str(launch_paranoid if launch_paranoid is not None else -9223372036854775808)
+    cmd = art_command(args, os.path.join(build_dir, "classes.jar"),
+                      "com.termux.terminal.LocalArtPerf",
+                      list(harness_args) + ["perfParanoid=" + paranoid_arg, "receipt=" + receipt], runtime_dir)
+    rc, out, err, secs = run(cmd, timeout=timeout, env=art_env(runtime_dir))
+    result, result_count = read_json_receipt(receipt)
+    android_data = os.path.join(runtime_dir, "ANDROID_DATA")
+    dalvik_cache = os.path.join(android_data, "dalvik-cache")
+    tmpdir = os.path.join(runtime_dir, "tmp")
+    return {"rc": rc, "secs": secs, "result": result, "result_count": result_count,
+            "stdout": out.splitlines(), "stdout_raw": out, "stderr_raw": err,
+            "stderr_tail": err.strip()[-2000:], "argv": cmd, "receipt_path": receipt,
+            "runtime_dir": runtime_dir, "android_data": android_data, "dalvik_cache": dalvik_cache,
+            "tmpdir": tmpdir, "java_io_tmpdir": tmpdir, "ld_preload_inherited": False,
+            "uid": os.getuid(),
+            "perf_event_paranoid": result.get("perf_event_paranoid") if isinstance(result, dict) else None}
+
+
+def run_canary(args, build_dir):
+    runtime_dir = next_runtime_dir(args, build_dir, "canary")
+    receipt_dir = ensure_dir(os.path.join(build_dir, "receipts"))
+    receipt = os.path.join(receipt_dir, "canary-%04d.txt" % (args._launch_counter - 1))
+    cmd = art_command(args, os.path.join(build_dir, "canary.jar"),
+                      "com.termux.terminal.ArtCanary", ["receipt=" + receipt], runtime_dir)
+    rc, out, err, secs = run(cmd, timeout=args.timeout, env=art_env(runtime_dir))
+    try:
+        with open(receipt, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        text = ""
+    if rc != 0 or not text.startswith("TERMUX_ART_CANARY_MAIN_OK\njava=Dalvik "):
+        raise SystemExit("ART_STARTUP_FAILURE: canary main marker missing/invalid; rc=%d receipt=%s stderr=%s"
+                         % (rc, receipt, err.strip()[-800:]))
+    android_data = os.path.join(runtime_dir, "ANDROID_DATA")
+    tmpdir = os.path.join(runtime_dir, "tmp")
+    return {"rc": rc, "secs": secs, "receipt_path": receipt, "receipt": text,
+            "stdout_raw": out, "stderr_raw": err, "argv": cmd,
+            "runtime_dir": runtime_dir, "android_data": android_data,
+            "dalvik_cache": os.path.join(android_data, "dalvik-cache"),
+            "tmpdir": tmpdir, "java_io_tmpdir": tmpdir, "ld_preload_inherited": False,
+            "uid": os.getuid(), "perf_event_paranoid": read_perf_event_paranoid()}
+
+
+def read_perf_event_paranoid():
+    try:
+        with open("/proc/sys/kernel/perf_event_paranoid") as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
 
 
 def _runtime_result(rec):
     if rec.get("rc") != 0 or rec.get("result_count") != 1 or not isinstance(rec.get("result"), dict):
-        raise ValueError("run failed or did not emit exactly one RESULT_JSON")
-    if "java=Dalvik " not in rec.get("stdout_raw", ""):
-        raise ValueError("missing actual ART runtime identity")
+        raise ValueError("run failed or did not emit exactly one RESULT_JSON receipt")
+    if not str(rec["result"].get("art_runtime", "")).startswith("Dalvik "):
+        raise ValueError("missing actual ART runtime identity in receipt")
     return rec["result"]
+
+
+def _integer(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def validate_measurement_metrics(rec, result):
+    required = (
+        "uid", "perf_event_paranoid", "instructions_status", "instructions_count",
+        "instructions_open_errno", "instructions_read_errno", "instructions_thread_count",
+        "page_faults_status", "minor_page_faults", "major_page_faults",
+        "vmhwm_status", "vmhwm_kb", "vmhwm_start_kb", "vmhwm_reset",
+        "java_heap_status", "java_heap_allocated_bytes", "java_gc_count", "java_heap_error",
+    )
+    missing = [key for key in required if key not in result]
+    if missing:
+        raise ValueError("missing measurement fields: " + ",".join(missing))
+    if not _integer(result["uid"]) or result["uid"] < 0:
+        raise ValueError("invalid per-process uid")
+    paranoid = result["perf_event_paranoid"]
+    if paranoid is not None and not _integer(paranoid):
+        raise ValueError("invalid perf_event_paranoid")
+    if "uid" not in rec or "perf_event_paranoid" not in rec:
+        raise ValueError("run envelope is missing uid or perf_event_paranoid")
+    if rec["uid"] != result["uid"] or rec["perf_event_paranoid"] != paranoid:
+        raise ValueError("run envelope uid/perf_event_paranoid contradicts result")
+
+    status = result["instructions_status"]
+    if status == "available":
+        if (not _integer(result["instructions_count"]) or result["instructions_count"] <= 0 or
+                not _integer(result["instructions_thread_count"]) or result["instructions_thread_count"] <= 0 or
+                result["instructions_open_errno"] != 0 or result["instructions_read_errno"] != 0):
+            raise ValueError("available instruction counter has inconsistent count/error fields")
+    elif status == "unavailable":
+        if result["instructions_count"] is not None or not _integer(result["instructions_thread_count"]):
+            raise ValueError("unavailable instruction counter must have null count and a thread count")
+        if result["instructions_open_errno"] == 0 and result["instructions_read_errno"] == 0:
+            raise ValueError("unavailable instruction counter lacks a named error")
+    else:
+        raise ValueError("unknown instructions_status")
+
+    if result["page_faults_status"] == "available":
+        if not all(_integer(result[k]) and result[k] >= 0 for k in ("minor_page_faults", "major_page_faults")):
+            raise ValueError("available page-fault counters are invalid")
+    elif result["page_faults_status"] == "unavailable":
+        if result["minor_page_faults"] is not None or result["major_page_faults"] is not None:
+            raise ValueError("unavailable page-fault counters must be null")
+    else:
+        raise ValueError("unknown page_faults_status")
+
+    if result["vmhwm_status"] == "available":
+        if (not _integer(result["vmhwm_kb"]) or result["vmhwm_kb"] <= 0 or
+                not _integer(result["vmhwm_start_kb"]) or result["vmhwm_start_kb"] <= 0 or
+                result["vmhwm_kb"] < result["vmhwm_start_kb"] or
+                not isinstance(result["vmhwm_reset"], bool)):
+            raise ValueError("available VmHWM fields are inconsistent")
+    elif result["vmhwm_status"] == "unavailable":
+        if result["vmhwm_kb"] is not None or not isinstance(result["vmhwm_reset"], bool):
+            raise ValueError("unavailable VmHWM must be null and state reset status")
+    else:
+        raise ValueError("unknown vmhwm_status")
+
+    if result["java_heap_status"] == "available":
+        if (not _integer(result["java_heap_allocated_bytes"]) or result["java_heap_allocated_bytes"] < 0 or
+                not _integer(result["java_gc_count"]) or result["java_gc_count"] < 0 or
+                not isinstance(result["java_heap_error"], str)):
+            raise ValueError("available ART heap/GC counters are invalid")
+    elif result["java_heap_status"] == "unavailable":
+        if (result["java_heap_allocated_bytes"] is not None or result["java_gc_count"] is not None or
+                not isinstance(result["java_heap_error"], str) or not result["java_heap_error"]):
+            raise ValueError("unavailable ART heap/GC counters need null values and an error")
+    else:
+        raise ValueError("unknown java_heap_status")
 
 
 def validate_bench(rec, layer, args, expected_sha):
     r = _runtime_result(rec)
+    validate_measurement_metrics(rec, r)
     if r.get("layer") != layer or r.get("workload_sha256") != expected_sha or r.get("workload_bytes") != args.workload_bytes:
         raise ValueError("wrong layer or workload identity")
     for key in ("process_cpu_nanos", "wall_nanos"):
@@ -364,6 +585,7 @@ def validate_bench(rec, layer, args, expected_sha):
 
 def validate_cache(rec):
     r = _runtime_result(rec)
+    validate_measurement_metrics(rec, r)
     rows = r.get("rows")
     if not isinstance(rows, int) or rows <= 0 or r.get("kind") != "cache_check":
         raise ValueError("wrong cache geometry or result kind")
@@ -439,6 +661,7 @@ def run_block(args, build_dir, jsonl, meta, sequence, workload, warmup):
 
 def run_cache(args, build_dir, jsonl, meta, label):
     rec = run_art(args, build_dir, ["mode=C", "label=" + label,
+                                    "cpuLib=" + os.path.join(build_dir, "lib", "libartcpuclock.so"),
                                     "columns=" + str(args.columns), "rows=" + str(args.rows),
                                     "transcriptRows=" + str(args.transcript_rows)], args.timeout)
     record(jsonl, {"kind": "cache", "meta": meta["header"], "run": rec})
@@ -460,11 +683,74 @@ def run_cache(args, build_dir, jsonl, meta, label):
     return r
 
 
+def run_instruction_self_check(args, build_dir, jsonl, meta):
+    samples = []
+    for index in range(args.self_check_runs):
+        rec = run_art(args, build_dir, ["mode=S", "label=selfcheck-%d" % index,
+                                        "cpuLib=" + os.path.join(build_dir, "lib", "libartcpuclock.so"),
+                                        "iterations=" + str(args.self_check_iterations)], args.timeout)
+        rec.update({"run_index": index, "uid": os.getuid(), "perf_event_paranoid": rec.get("perf_event_paranoid")})
+        if rec["rc"] != 0 or rec["result"] is None:
+            record(jsonl, {"kind": "self_check", "meta": meta["header"], "run": rec})
+            raise SystemExit("instruction self-check ART run failed: rc=%d stderr=%s" % (rec["rc"], rec["stderr_tail"][-800:]))
+        result = _runtime_result(rec)
+        validate_measurement_metrics(rec, result)
+        if (result.get("kind") != "instruction_self_check" or
+                result.get("iterations") != args.self_check_iterations or
+                not _integer(result.get("checksum")) or
+                not _integer(result.get("cpu_nanos")) or result["cpu_nanos"] <= 0):
+            raise SystemExit("instruction self-check receipt is malformed")
+        samples.append(result)
+        record(jsonl, {"kind": "self_check", "meta": meta["header"], "run": rec})
+        print("SELF_CHECK run=%d iterations=%d instructions=%s (%s; threads=%s) cpu_ns=%d"
+              % (index, args.self_check_iterations, result.get("instructions_count"),
+                 result.get("instructions_status"), result.get("instructions_thread_count"), result["cpu_nanos"]))
+
+    if len({sample["checksum"] for sample in samples}) != 1:
+        raise SystemExit("known-loop checksum varied across self-check runs")
+    cpu_values = [sample["cpu_nanos"] for sample in samples]
+    instruction_values = [sample["instructions_count"] for sample in samples
+                          if sample["instructions_status"] == "available"]
+    def dispersion(values):
+        if len(values) < 2:
+            return {"n": len(values), "mean": statistics.mean(values) if values else None,
+                    "cv": None, "range_over_median_pct": None}
+        median = statistics.median(values)
+        mean = statistics.mean(values)
+        return {"n": len(values), "min": min(values), "median": median, "max": max(values),
+                "mean": mean, "cv": statistics.pstdev(values) / mean if mean else None,
+                "range_over_median_pct": 100.0 * (max(values) - min(values)) / median if median else None}
+    instruction_stats = dispersion(instruction_values)
+    cpu_stats = dispersion(cpu_values)
+    instruction_status = ("available" if len(instruction_values) == len(samples) else
+                          ("unavailable" if not instruction_values else "partial_unavailable"))
+    instruction_stable = (instruction_stats["cv"] is not None and instruction_stats["cv"] <= 0.02
+                          if instruction_status == "available" else None)
+    summary = {
+        "iterations": args.self_check_iterations,
+        "checksum": samples[0]["checksum"],
+        "instruction_status": instruction_status,
+        "instructions": instruction_stats,
+        "process_cpu_nanos": cpu_stats,
+        "instruction_stability_cv_limit": 0.02,
+        "instructions_stable": instruction_stable,
+        "instruction_conclusion": ("stable" if instruction_stable is True else
+                                   ("unstable: CV above 2%" if instruction_stable is False else
+                                    "unavailable; no instruction stability conclusion")),
+        "samples": len(samples),
+    }
+    meta["instruction_self_check"] = summary
+    record(jsonl, {"kind": "self_check_summary", "meta": meta["header"], "summary": summary})
+    print("SELF_CHECK_SUMMARY instructions=%s cpu=%s instruction_status=%s instructions_stable=%s"
+          % (summary["instructions"], summary["process_cpu_nanos"], summary["instruction_status"], summary["instructions_stable"]))
+    return summary
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", default=REPO_DEFAULT)
     ap.add_argument("--rev", default=DEFAULT_REV)
-    ap.add_argument("--build-dir", default=None, help="new/empty owned output; default unique TMPDIR directory")
+    ap.add_argument("--build-dir", default=None, help="new/empty owned output; default under TERMUX_ART_PERF_OUTPUT_DIR, TMPDIR, or $HOME/.cache/termux-harness")
     ap.add_argument("--mode", choices=["build", "calibrate", "measure"], default="calibrate")
     ap.add_argument("--workload-bytes", type=int, default=1 << 20)
     ap.add_argument("--warmup-bytes", type=int, default=64 << 10)
@@ -475,6 +761,8 @@ def main():
     ap.add_argument("--jit", action="store_true", help="enable JIT (default: -Xusejit:false)")
     ap.add_argument("--blocks", type=int, default=1, help="ABBA+AA blocks for --mode measure")
     ap.add_argument("--timeout", type=int, default=180, help="per-ART-process timeout seconds")
+    ap.add_argument("--self-check-runs", type=int, default=7, help="independent ART invocations for the known-loop instruction calibration")
+    ap.add_argument("--self-check-iterations", type=int, default=1000000, help="iterations in the known-loop calibration")
     args = ap.parse_args()
 
     if args.workload_bytes > (2 << 20) and args.mode != "measure":
@@ -482,11 +770,18 @@ def main():
 
     if args.blocks < 1 or args.frame_bytes < 1 or args.workload_bytes < 1 or args.warmup_bytes < 1:
         raise SystemExit("blocks and byte lengths must be positive")
+    if args.self_check_runs < 3 or args.self_check_iterations < 1:
+        raise SystemExit("self-check requires at least 3 runs and positive iterations")
+    args._launch_counter = 0
     rev_requested = args.rev
     rev_resolved = git(args.repo, "rev-parse", "--verify", args.rev + "^{commit}").strip()
     args.rev = rev_resolved
     if args.build_dir is None:
-        args.build_dir = tempfile.mkdtemp(prefix="termux-art-perf-", dir=os.environ.get("TMPDIR"))
+        output_root = (os.environ.get("TERMUX_ART_PERF_OUTPUT_DIR") or os.environ.get("TMPDIR") or
+                       os.path.join(os.path.expanduser("~"), ".cache", "termux-harness"))
+        output_root = os.path.abspath(os.path.expanduser(output_root))
+        ensure_dir(output_root)
+        args.build_dir = tempfile.mkdtemp(prefix="termux-art-perf-", dir=output_root)
     else:
         args.build_dir = os.path.abspath(os.path.expanduser(args.build_dir))
         if os.path.islink(args.build_dir) or (os.path.exists(args.build_dir) and
@@ -504,6 +799,9 @@ def main():
         "rev_requested": rev_requested,
         "rev_resolved": rev_resolved,
         "art": DALVIKVM,
+        "uid": os.getuid(),
+        "perf_event_paranoid": read_perf_event_paranoid(),
+        "classpath_container": "JAR ZIP containing classes.dex",
         "art_args": ("-Xusejit:false " if not args.jit else "") + "-Xnoimage-dex2oat -Xallowinmemorycompilation",
         "jit": args.jit,
         "boot_jars": BOOT_JARS,
@@ -529,6 +827,12 @@ def main():
           % (rev_resolved[:12], work_sha[:16], args.workload_bytes,
              (args.workload_bytes + args.frame_bytes - 1) // args.frame_bytes, args.jit))
 
+    if args.mode != "build":
+        canary = run_canary(args, build_dir)
+        record(jsonl, {"kind": "canary", "meta": header, "run": canary})
+        print("CANARY PASS uid=%d paranoid=%s receipt=%s"
+              % (canary["uid"], canary["perf_event_paranoid"], canary["receipt_path"]))
+
     if args.mode == "build":
         print("BUILD_ONLY\trev=%s\tdex=%s" % (rev_resolved[:12], os.path.join(build_dir, "dex", "classes.dex")))
         return
@@ -536,6 +840,7 @@ def main():
     if args.mode == "calibrate":
         a = run_block(args, build_dir, jsonl, meta, ["A"], work, warm)
         b = run_block(args, build_dir, jsonl, meta, ["B"], work, warm)
+        self_check = run_instruction_self_check(args, build_dir, jsonl, meta)
         cache = run_cache(args, build_dir, jsonl, meta, "calibrate-C")
         checks = {
             "transcript_A_eq_B": a[0]["transcript_sha256"] == b[0]["transcript_sha256"],
@@ -543,17 +848,21 @@ def main():
             "B_published_frames_positive": b[0]["published_frames"] > 0,
             "B_consumed_frames_positive": b[0]["frames_consumed"] > 0,
             "cpu_clock_is_jni": str(b[0]["cpu_source"]).startswith("jni:"),
+            "known_loop_records_complete": self_check["samples"] == args.self_check_runs,
+            "known_loop_instruction_counter_stable": (self_check["instructions_stable"]
+                if self_check["instruction_status"] == "available" else None),
             "cache_content_match": cache["all_content_matches_fresh_copy"],
             "cache_expectations_ok": cache["all_expectations_ok"],
             "cache_immutability_ok": cache["immutability_mismatches"] == 0,
         }
         for k, v in checks.items():
-            print("CHECK\t%s\t%s" % (k, "PASS" if v else "FAIL"))
+            outcome = "UNAVAILABLE" if v is None else ("PASS" if v else "FAIL")
+            print("CHECK %s %s" % (k, outcome))
         meta["checks"] = checks
         meta["calibration_label"] = "NOT a formal measurement (single bounded pass)"
         print("CALIBRATION_ONLY\tform this run is functional calibration, not formal throughput measurement")
         print("JSONL\t" + jsonl)
-        if not all(checks.values()):
+        if any(v is False for v in checks.values()):
             raise SystemExit("calibration checks failed")
         return
 
@@ -564,6 +873,8 @@ def main():
         res = run_block(args, build_dir, jsonl, meta, seq, work, warm)
         block_rec = {"block": block, "sequence": seq,
                      "cpu_nanos": [r["process_cpu_nanos"] for r in res],
+                     "instructions_count": [r["instructions_count"] for r in res],
+                     "instructions_status": [r["instructions_status"] for r in res],
                      "wall_nanos": [r["wall_nanos"] for r in res],
                      "transcript_sha_equal": len({r["transcript_sha256"] for r in res}) == 1}
         if not block_rec["transcript_sha_equal"]:

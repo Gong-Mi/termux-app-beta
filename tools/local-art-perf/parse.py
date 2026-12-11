@@ -68,10 +68,11 @@ def main():
     args = ap.parse_args()
 
     entries = load(args.jsonl)
+    formal_verification = None
     if any(e.get("meta", {}).get("formal_measurement") is True for e in entries):
         from verify import verify
         from pathlib import Path
-        verify(entries, artifact_root=Path(args.jsonl).resolve().parent)  # Reject partial/failed series.
+        formal_verification = verify(entries, artifact_root=Path(args.jsonl).resolve().parent)
     benches = [e for e in entries if e.get("kind") == "bench" and e.get("run", {}).get("result")]
     caches = [e for e in entries if e.get("kind") == "cache" and e.get("run", {}).get("result")]
     if not benches:
@@ -116,6 +117,20 @@ def main():
             "transcript_sha256": r.get("transcript_sha256"),
             "cpu_source": r.get("cpu_source"),
             "art_pid": r.get("art_pid"),
+            "uid": r.get("uid"),
+            "perf_event_paranoid": r.get("perf_event_paranoid"),
+            "instructions_status": r.get("instructions_status"),
+            "instructions_count": r.get("instructions_count"),
+            "instructions_thread_count": r.get("instructions_thread_count"),
+            "minor_page_faults": r.get("minor_page_faults"),
+            "major_page_faults": r.get("major_page_faults"),
+            "page_faults_status": r.get("page_faults_status"),
+            "vmhwm_kb": r.get("vmhwm_kb"),
+            "vmhwm_status": r.get("vmhwm_status"),
+            "vmhwm_reset": r.get("vmhwm_reset"),
+            "java_heap_status": r.get("java_heap_status"),
+            "java_heap_allocated_bytes": r.get("java_heap_allocated_bytes"),
+            "java_gc_count": r.get("java_gc_count"),
         })
         print("RUN\tidx=%s\tlayer=%s\tcpu_ns=%s\twall_ns=%s\tcpu_ms=%.1f\twall_ms=%.1f\tMBps_cpu=%.3f"
               "\tutil=%.3f\tappend=%s\tpublished=%s\tsnapshot_ns=%s\tread_ns=%s\tappend_ns=%s"
@@ -127,21 +142,46 @@ def main():
                  rows[-1]["snapshot_ns"], rows[-1]["read_ns"], rows[-1]["append_ns"],
                  rows[-1]["frames_consumed"], rows[-1]["frames_dropped"],
                  (rows[-1]["transcript_sha256"] or "")[:16], rows[-1]["cpu_source"]))
+        print("METRICS idx=%s uid=%s paranoid=%s instructions=%s (%s; threads=%s) VmHWM_kB=%s (reset=%s) minor_faults=%s major_faults=%s java_alloc_bytes=%s gc_count=%s"
+              % (rows[-1]["run_index"], rows[-1]["uid"], rows[-1]["perf_event_paranoid"],
+                 rows[-1]["instructions_count"], rows[-1]["instructions_status"],
+                 rows[-1]["instructions_thread_count"], rows[-1]["vmhwm_kb"], rows[-1]["vmhwm_reset"],
+                 rows[-1]["minor_page_faults"], rows[-1]["major_page_faults"],
+                 rows[-1]["java_heap_allocated_bytes"], rows[-1]["java_gc_count"]))
 
     summary = {"source": args.jsonl, "formal_measurement": formal, "header": header, "layers": {},
                "runs": rows}
+    if formal_verification is not None:
+        summary["formal_verification"] = formal_verification
     for layer in sorted({r["layer"] for r in rows}):
         group = [r for r in rows if r["layer"] == layer]
         cpu = [r["cpu_ns"] for r in group if r["cpu_ns"] is not None and r["cpu_ns"] >= 0]
         wall = [r["wall_ns"] for r in group if r["wall_ns"] is not None]
         mbps = [r["mbps_cpu"] for r in group]
         util = [r["cpu_util"] for r in group if r["cpu_util"] is not None]
+        metric_specs = {
+            "instructions_count": ("instructions_status", "available"),
+            "vmhwm_kb": ("vmhwm_status", "available"),
+            "minor_page_faults": ("page_faults_status", "available"),
+            "major_page_faults": ("page_faults_status", "available"),
+            "java_heap_allocated_bytes": ("java_heap_status", "available"),
+            "java_gc_count": ("java_heap_status", "available"),
+        }
+        measured_metrics = {}
+        for metric, (status_key, available_status) in metric_specs.items():
+            values = [r[metric] for r in group if r.get(status_key) == available_status
+                      and isinstance(r.get(metric), (int, float))]
+            measured_metrics[metric] = {
+                "status": "available" if values else "unavailable; no conclusion",
+                "values": summarize(values, args.resamples, args.seed) if values else None,
+            }
         layer_summary = {
             "n": len(group),
             "cpu_ns": summarize(cpu, args.resamples, args.seed),
             "wall_ns": summarize(wall, args.resamples, args.seed),
             "mbps_cpu": summarize(mbps, args.resamples, args.seed),
             "cpu_utilization": summarize(util, args.resamples, args.seed),
+            "metrics": measured_metrics,
         }
         summary["layers"][layer] = layer_summary
         print("LAYER\t%s\tn=%d\tcpu_ms_median=%.1f\tcpu_ms_min=%.1f\tcpu_ms_max=%.1f"
@@ -149,6 +189,18 @@ def main():
               % (layer, len(group), layer_summary["cpu_ns"]["median"] / 1e6,
                  layer_summary["cpu_ns"]["min"] / 1e6, layer_summary["cpu_ns"]["max"] / 1e6,
                  layer_summary["mbps_cpu"]["median"], layer_summary["mbps_cpu"]["bootstrap_ci95_median"]))
+        for metric, data in measured_metrics.items():
+            metric_stats = data["values"]
+            print("METRIC_SUMMARY layer=%s metric=%s status=%s median=%s min=%s max=%s"
+                  % (layer, metric, data["status"],
+                     metric_stats["median"] if metric_stats is not None else None,
+                     metric_stats["min"] if metric_stats is not None else None,
+                     metric_stats["max"] if metric_stats is not None else None))
+
+    self_check_summaries = [e.get("summary") for e in entries if e.get("kind") == "self_check_summary"]
+    if self_check_summaries:
+        summary["instruction_self_check"] = self_check_summaries[-1]
+        print("INSTRUCTION_SELF_CHECK " + json.dumps(self_check_summaries[-1], sort_keys=True))
 
     # ABBA / AA placebo diagnostics, only when a measure block layout is present.
     meta_records = [e for e in entries if e.get("kind") == "meta"]

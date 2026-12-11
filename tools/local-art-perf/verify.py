@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import random
 import statistics
+import zipfile
 
 SPEC = importlib.util.spec_from_file_location('local_art_perf_run', Path(__file__).with_name('run.py'))
 RUNNER = importlib.util.module_from_spec(SPEC)
@@ -22,13 +23,103 @@ def interval(values, seed=26031, count=10000):
     return [samples[int((count-1)*0.025)], samples[int((count-1)*0.975)]]
 
 
+def metric_summary(values):
+    if not values:
+        return None
+    return {
+        'n':len(values), 'min':min(values), 'median':statistics.median(values), 'max':max(values),
+        'bootstrap_ci95_median':interval(values) if len(values) >= 3 else None,
+    }
+
+
+def validate_launch_record(rec, artifact_root=None, check_files=True):
+    required = ('runtime_dir', 'android_data', 'dalvik_cache', 'tmpdir', 'java_io_tmpdir',
+                'ld_preload_inherited', 'uid', 'perf_event_paranoid', 'receipt_path', 'argv')
+    if any(key not in rec for key in required):
+        raise ValueError('ART launch record is missing isolation/provenance fields')
+    if rec['ld_preload_inherited'] is not False:
+        raise ValueError('ART child must not inherit LD_PRELOAD')
+    if not isinstance(rec['uid'], int) or rec['uid'] < 0:
+        raise ValueError('invalid launch uid')
+    if rec['perf_event_paranoid'] is not None and not isinstance(rec['perf_event_paranoid'], int):
+        raise ValueError('invalid launch perf_event_paranoid')
+    if rec['dalvik_cache'] != str(Path(rec['android_data']) / 'dalvik-cache'):
+        raise ValueError('dalvik-cache is not isolated beneath this run ANDROID_DATA')
+    if rec['tmpdir'] != rec['java_io_tmpdir']:
+        raise ValueError('TMPDIR and java.io.tmpdir differ')
+    argv = rec['argv']
+    try:
+        cp_index = argv.index('-cp')
+        classpath = argv[cp_index + 1]
+    except (ValueError, IndexError, TypeError):
+        raise ValueError('ART launch is missing a classpath container')
+    if not classpath.endswith('.jar') or classpath.endswith('.dex'):
+        raise ValueError('ART classpath must be a jar/zip container, not raw classes.dex')
+    if '-Djava.io.tmpdir=' + rec['java_io_tmpdir'] not in argv:
+        raise ValueError('ART argv does not bind its isolated java.io.tmpdir')
+    if check_files and artifact_root is not None:
+        root = Path(artifact_root).resolve()
+        classpath_path = Path(classpath).resolve()
+        try:
+            classpath_path.relative_to(root)
+        except ValueError:
+            raise ValueError('ART JAR classpath escaped the evidence root')
+        if not classpath_path.is_file():
+            raise ValueError('ART JAR classpath file is missing: ' + str(classpath_path))
+        try:
+            with zipfile.ZipFile(classpath_path) as archive:
+                dex = archive.read('classes.dex')
+        except (OSError, KeyError, zipfile.BadZipFile):
+            raise ValueError('ART classpath is not a readable ZIP/JAR containing classes.dex')
+        if len(dex) < 8 or dex[:3] != b'dex' or dex[3] != 10 or dex[7] != 0:
+            raise ValueError('ART JAR does not contain a valid DEX header')
+        runtime_dir = Path(rec['runtime_dir']).resolve()
+        try:
+            runtime_dir.relative_to(root)
+        except ValueError:
+            raise ValueError('ART runtime isolation directory escaped the evidence root')
+        if not runtime_dir.is_dir() or not Path(rec['android_data']).is_dir() or not Path(rec['tmpdir']).is_dir():
+            raise ValueError('ART run isolation directories are missing')
+        recorded_path = Path(rec['receipt_path']).resolve()
+        try:
+            relative_receipt = recorded_path.relative_to(root)
+        except ValueError:
+            raise ValueError('ART receipt path escaped the evidence root')
+        path = root / relative_receipt
+        if not path.is_file():
+            raise ValueError('ART result receipt file is missing: ' + str(path))
+        text = path.read_text(encoding='utf-8')
+        if 'receipt' in rec:
+            lines = text.splitlines()
+            if (text != rec['receipt'] or len(lines) < 2 or lines[0] != 'TERMUX_ART_CANARY_MAIN_OK' or
+                    not lines[1].startswith('java=Dalvik ')):
+                raise ValueError('canary receipt file does not contain its recorded named main marker')
+        else:
+            parsed, count = RUNNER.read_json_receipt(str(path))
+            if count != 1 or parsed != rec.get('result'):
+                raise ValueError('ART result receipt file does not match JSONL run result')
+
+
 def verify(entries, check_files=True, artifact_root=None):
     bench = [e for e in entries if e.get('kind') == 'bench']
     cache = [e for e in entries if e.get('kind') == 'cache']
     metas = [e for e in entries if e.get('kind') == 'meta']
-    if len(metas) != 1 or not bench or len(cache) != 1:
-        raise ValueError('missing/duplicate measurement completion, bench, or cache record')
+    canaries = [e for e in entries if e.get('kind') == 'canary']
+    if len(metas) != 1 or not bench or len(cache) != 1 or len(canaries) != 1:
+        raise ValueError('missing/duplicate measurement completion, canary, bench, or cache record')
     header = metas[0].get('meta', {})
+    canary = canaries[0].get('run', {})
+    if canary.get('rc') != 0 or canary.get('uid') != header.get('uid'):
+        raise ValueError('same-UID ART startup canary did not pass')
+    launch_records = [canary] + [item.get('run', {}) for item in bench + cache]
+    for launch in launch_records:
+        validate_launch_record(launch, artifact_root=artifact_root, check_files=check_files)
+    if len({launch['runtime_dir'] for launch in launch_records}) != len(launch_records):
+        raise ValueError('ART runs share runtime isolation directories')
+    if len({launch['android_data'] for launch in launch_records}) != len(launch_records):
+        raise ValueError('ART runs share ANDROID_DATA')
+    if len({launch['tmpdir'] for launch in launch_records}) != len(launch_records):
+        raise ValueError('ART runs share TMPDIR/java.io.tmpdir')
     if header.get('formal_measurement') is not True:
         raise ValueError('not a completed measurement series')
     blocks = metas[0].get('blocks', [])
@@ -62,21 +153,77 @@ def verify(entries, check_files=True, artifact_root=None):
             if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != header[sha_key]:
                 raise ValueError('referenced measured input missing or changed: ' + str(path))
     ratios, placebo, a_cpu, b_cpu, paired = [], [], [], [], []
+    instruction_ratios, a_instructions, b_instructions = [], [], []
     for block, declared in enumerate(blocks):
         rs = raw[block*6:block*6+6]
         cpu = [r['process_cpu_nanos'] for r in rs]
         wall = [r['wall_nanos'] for r in rs]
-        if declared.get('cpu_nanos') != cpu or declared.get('wall_nanos') != wall or declared.get('transcript_sha_equal') is not True:
+        instruction_counts = [r['instructions_count'] for r in rs]
+        instruction_statuses = [r['instructions_status'] for r in rs]
+        if (declared.get('cpu_nanos') != cpu or declared.get('wall_nanos') != wall or
+                declared.get('instructions_count') != instruction_counts or
+                declared.get('instructions_status') != instruction_statuses or
+                declared.get('transcript_sha_equal') is not True):
             raise ValueError('block summary contradicts individual raw runs')
         ratio = (cpu[1]+cpu[2])/(cpu[0]+cpu[3])
         aa = cpu[5]/cpu[4]
+        iratio = None
+        if all(x == 'available' for x in instruction_statuses):
+            iratio = (instruction_counts[1]+instruction_counts[2])/(instruction_counts[0]+instruction_counts[3])
+            instruction_ratios.append(iratio)
+            a_instructions += [instruction_counts[0], instruction_counts[3]]
+            b_instructions += [instruction_counts[1], instruction_counts[2]]
         ratios.append(ratio); placebo.append(aa)
         a_cpu += [cpu[0], cpu[3]]; b_cpu += [cpu[1], cpu[2]]
-        paired.append({'block':block, 'worker_to_direct_cpu_ratio':ratio, 'AA_cpu_ratio':aa,
-                       'cpu_nanos':cpu, 'wall_nanos':wall})
+        paired.append({'block':block, 'worker_to_direct_cpu_ratio':ratio,
+                       'worker_to_direct_instruction_ratio':iratio, 'AA_cpu_ratio':aa,
+                       'cpu_nanos':cpu, 'instructions_count':instruction_counts,
+                       'instructions_status':instruction_statuses, 'wall_nanos':wall})
+
+    unavailable_metrics = []
+    layer_metrics = {}
+    metric_statuses = {
+        'instructions_count': ('instructions_status', 'available'),
+        'vmhwm_kb': ('vmhwm_status', 'available'),
+        'minor_page_faults': ('page_faults_status', 'available'),
+        'major_page_faults': ('page_faults_status', 'available'),
+        'java_heap_allocated_bytes': ('java_heap_status', 'available'),
+        'java_gc_count': ('java_heap_status', 'available'),
+    }
+    for layer in ('A', 'B'):
+        group = [r for r in raw if r['layer'] == layer]
+        layer_metrics[layer] = {}
+        for metric, (status_key, good_status) in metric_statuses.items():
+            values = [r[metric] for r in group if r.get(status_key) == good_status and r.get(metric) is not None]
+            if len(values) == len(group) and values:
+                layer_metrics[layer][metric] = {'status':'available', 'summary':metric_summary(values)}
+            else:
+                status = 'unavailable' if not values else 'partial_unavailable'
+                layer_metrics[layer][metric] = {'status':status, 'n_available':len(values), 'n_total':len(group),
+                                                'summary':metric_summary(values) if values else None,
+                                                'conclusion':'refused: metric unavailable for one or more runs'}
+                if metric not in unavailable_metrics:
+                    unavailable_metrics.append(metric)
+    instruction_complete = len(instruction_ratios) == len(blocks)
+    instruction_ratio_median = statistics.median(instruction_ratios) if instruction_complete else None
+    instruction_ci = interval(instruction_ratios) if instruction_complete and len(instruction_ratios) >= 3 else None
+    cpu_ratio_median = statistics.median(ratios)
+    cpu_ci = interval(ratios)
+    if instruction_ci is not None:
+        ratios_consistent = max(instruction_ci[0], cpu_ci[0]) <= min(instruction_ci[1], cpu_ci[1])
+        consistency = '95% bootstrap intervals overlap' if ratios_consistent else '95% bootstrap intervals do not overlap'
+        ratio_difference_pct = 100.0 * (instruction_ratio_median - cpu_ratio_median) / cpu_ratio_median
+    else:
+        ratios_consistent = None
+        consistency = 'not comparable: instruction ratio unavailable or fewer than 3 complete blocks'
+        ratio_difference_pct = None
+    if not instruction_complete:
+        unavailable_metrics.append('worker/direct instruction ratio')
+
     r = cache[0]['run']['result']
     result = {
         'status':'COMPLETE_MEASURED', 'source_ref':header['rev_resolved'],
+        'uid':header.get('uid'), 'perf_event_paranoid':header.get('perf_event_paranoid'),
         'workload_sha256':header['workload_sha256'], 'workload_bytes_each_run':header['workload_bytes'],
         'jit':header['jit'], 'runs':len(raw), 'blocks':len(blocks),
         'comparison':'current direct parser vs current worker pipeline, NOT an optimization speedup',
@@ -84,20 +231,33 @@ def verify(entries, check_files=True, artifact_root=None):
         'worker_cpu_ms_median_ABBA':statistics.median(b_cpu)/1e6,
         'direct_MB_per_cpu_second_median_ABBA':statistics.median(header['workload_bytes']*1e3/x for x in a_cpu),
         'worker_MB_per_cpu_second_median_ABBA':statistics.median(header['workload_bytes']*1e3/x for x in b_cpu),
-        'worker_to_direct_cpu_ratio_median':statistics.median(ratios),
-        'worker_to_direct_cpu_ratio_bootstrap_ci95':interval(ratios),
+        'worker_to_direct_cpu_ratio_median':cpu_ratio_median,
+        'worker_to_direct_cpu_ratio_bootstrap_ci95':cpu_ci,
+        'worker_to_direct_instruction_ratio_median':instruction_ratio_median,
+        'worker_to_direct_instruction_ratio_bootstrap_ci95':instruction_ci,
+        'instruction_cpu_ratio_difference_pct':ratio_difference_pct,
+        'instruction_cpu_ratio_consistent_by_ci_overlap':ratios_consistent,
+        'instruction_cpu_ratio_consistency':consistency,
+        'instruction_conclusion':('available' if instruction_complete else
+                                  'unavailable; no instruction ratio conclusion'),
+        'per_layer_metrics':layer_metrics,
+        'unavailable_metrics':sorted(set(unavailable_metrics)),
         'AA_cpu_ratio_median':statistics.median(placebo), 'AA_cpu_ratio_bootstrap_ci95':interval(placebo),
         'paired_blocks':paired,
         'final_transcript_sha256':raw[0]['transcript_sha256'],
         'worker_append_commands':[x['append_commands'] for x in raw if x['layer']=='B'],
         'worker_snapshot_ms_wall':[x['metrics_snapshot_nanos_wall']/1e6 for x in raw if x['layer']=='B'],
         'cache':{'scenarios':r['scenarios'], 'total_reused_rows':r['total_reused_rows'],
-                 'total_new_rows':r['total_new_rows'], 'immutability_mismatches':r['immutability_mismatches']},
+                 'total_new_rows':r['total_new_rows'], 'immutability_mismatches':r['immutability_mismatches'],
+                 'metrics':{key:r.get(key) for key in metric_statuses}},
         'limits':['bare ART with JIT disabled; not installed beta ART/AOT identity',
                   'A: 4KiB append calls; B: production 64KiB queue/32KiB batch/64KiB receive',
                   'B timing includes producer/consumer/GC and bounded stop/join, not only parser',
                   'four independent ABBA blocks when default parent batch is used; CI remains sample-limited',
                   'cache timings are single-pass wall values; only row identity/copy counts are deterministic',
+                  'instructions are user-only perf_event_open counters summed over /proc/self/task threads present at interval start; later-created threads are not included',
+                  'VmHWM is process-level; clear_refs reset is best effort, so when reset fails the value includes pre-interval high-water memory',
+                  'ART heap allocation/GC counters are VMDebug runtime stats and depend on ART configuration',
                   'no real PTY, UI, GPU or present evidence']}
     return result
 
@@ -114,9 +274,19 @@ def self_test(entries, artifact_root=None):
     cases['false_block_summary']=corrupt
     corrupt = copy.deepcopy(entries); next(x for x in corrupt if x.get('kind')=='bench')['run']['result']['transcript_sha256']='f'*64
     cases['consumed_output_mismatch']=corrupt
+    corrupt = copy.deepcopy(entries); next(x for x in corrupt if x.get('kind')=='bench')['run']['result'].pop('instructions_count')
+    cases['missing_instruction_metric']=corrupt
+    corrupt = copy.deepcopy(entries); first=next(x for x in corrupt if x.get('kind')=='bench')['run']['result']
+    first['instructions_status']='unavailable'
+    first['instructions_count']=1
+    cases['unavailable_instruction_with_forged_count']=corrupt
+    corrupt = copy.deepcopy(entries); next(x for x in corrupt if x.get('kind')=='bench')['run']['result'].pop('java_gc_count')
+    cases['missing_gc_metric']=corrupt
+    corrupt = copy.deepcopy(entries); next(x for x in corrupt if x.get('kind')=='bench')['run']['perf_event_paranoid']+=1
+    cases['paranoid_envelope_mismatch']=corrupt
     for name, value in cases.items():
         try:
-            verify(value, artifact_root=artifact_root)
+            verify(value, check_files=False, artifact_root=artifact_root)
         except ValueError:
             continue
         raise AssertionError('false-green verifier: ' + name)

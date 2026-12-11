@@ -12,13 +12,26 @@ spec.loader.exec_module(runner)
 
 
 class Gates(unittest.TestCase):
+    def metrics(self):
+        return {'uid': 10123, 'perf_event_paranoid': -1,
+                'instructions_status': 'available', 'instructions_count': 123456,
+                'instructions_open_errno': 0, 'instructions_read_errno': 0,
+                'instructions_thread_count': 3,
+                'page_faults_status': 'available', 'minor_page_faults': 2, 'major_page_faults': 0,
+                'vmhwm_status': 'available', 'vmhwm_kb': 5000, 'vmhwm_start_kb': 4800, 'vmhwm_reset': True,
+                'java_heap_status': 'available', 'java_heap_allocated_bytes': 4096, 'java_gc_count': 0,
+                'java_heap_error': ''}
+
     def bench(self):
-        return {'rc': 0, 'result_count': 1, 'stdout_raw': 'HARNESS\tjava=Dalvik 2.1.0\n',
-                'result': {'layer': 'B', 'workload_sha256': 'a' * 64, 'workload_bytes': 1024,
-                           'process_cpu_nanos': 1234, 'wall_nanos': 5000,
-                           'cpu_source': 'jni:clock_gettime(CLOCK_PROCESS_CPUTIME_ID)',
-                           'metrics_input_bytes': 1024, 'published_frames': 2,
-                           'frames_consumed': 2, 'transcript_sha256': 'b' * 64}}
+        result = {'layer': 'B', 'workload_sha256': 'a' * 64, 'workload_bytes': 1024,
+                  'process_cpu_nanos': 1234, 'wall_nanos': 5000,
+                  'cpu_source': 'jni:clock_gettime(CLOCK_PROCESS_CPUTIME_ID)',
+                  'metrics_input_bytes': 1024, 'published_frames': 2,
+                  'frames_consumed': 2, 'transcript_sha256': 'b' * 64,
+                  'art_runtime': 'Dalvik 2.1.0'}
+        result.update(self.metrics())
+        return {'rc': 0, 'result_count': 1, 'stdout_raw': '', 'uid': 10123,
+                'perf_event_paranoid': -1, 'result': result}
 
     def cache(self):
         expected = [('baseline-full-copy',24), ('idle-nochange',0), ('sparse-single-row',1),
@@ -28,10 +41,13 @@ class Gates(unittest.TestCase):
                       'expected_new_rows': new, 'expect_ok': True,
                       'content_matches_fresh_copy': True,
                       'snapshot_stable_after_later_mutations': True} for name,new in expected]
-        return {'rc':0, 'result_count':1, 'stdout_raw':'HARNESS\tjava=Dalvik 2.1.0\n',
-                'result':{'kind':'cache_check','rows':24,'scenarios':scenarios,
-                          'all_content_matches_fresh_copy':True,'all_expectations_ok':True,
-                          'immutability_mismatches':0,'total_new_rows':102,'total_reused_rows':114}}
+        result = {'kind':'cache_check','rows':24,'scenarios':scenarios,
+                  'all_content_matches_fresh_copy':True,'all_expectations_ok':True,
+                  'immutability_mismatches':0,'total_new_rows':102,'total_reused_rows':114,
+                  'art_runtime':'Dalvik 2.1.0'}
+        result.update(self.metrics())
+        return {'rc':0, 'result_count':1, 'stdout_raw':'', 'uid':10123,
+                'perf_event_paranoid':-1, 'result':result}
 
     def check_bench(self, rec):
         return runner.validate_bench(rec, 'B', SimpleNamespace(workload_bytes=1024), 'a'*64)
@@ -39,8 +55,14 @@ class Gates(unittest.TestCase):
     def test_bench_positive(self):
         self.check_bench(self.bench())
 
+    def test_bench_receipt_survives_silenced_stdout(self):
+        rec=self.bench()
+        rec['stdout_raw']=''
+        rec['stdout']=[]
+        self.check_bench(rec)
+
     def test_bench_rejects_consumed_failures(self):
-        variants = [('rc', -6), ('result_count', 0), ('result_count', 2), ('stdout_raw', '')]
+        variants = [('rc', -6), ('result_count', 0), ('result_count', 2)]
         for key,value in variants:
             with self.subTest(key=key,value=value):
                 rec=self.bench(); rec[key]=value
@@ -52,6 +74,39 @@ class Gates(unittest.TestCase):
             with self.subTest(key=key):
                 rec=self.bench(); rec['result'][key]=value
                 with self.assertRaises(ValueError): self.check_bench(rec)
+
+    def test_metrics_missing_or_inconsistent_are_rejected(self):
+        for field in ('instructions_count', 'perf_event_paranoid', 'vmhwm_kb', 'minor_page_faults',
+                      'java_heap_allocated_bytes', 'java_gc_count'):
+            with self.subTest(field=field):
+                rec=self.bench(); rec['result'].pop(field)
+                with self.assertRaises(ValueError): self.check_bench(rec)
+        variants = [
+            ('instructions_count', None),
+            ('instructions_thread_count', 0),
+            ('vmhwm_kb', 1),
+            ('minor_page_faults', -1),
+            ('java_gc_count', -1),
+        ]
+        for key,value in variants:
+            with self.subTest(key=key):
+                rec=self.bench(); rec['result'][key]=value
+                with self.assertRaises(ValueError): self.check_bench(rec)
+        rec=self.bench(); rec['perf_event_paranoid']=-2
+        with self.assertRaises(ValueError): self.check_bench(rec)
+
+    def test_explicitly_unavailable_instructions_are_not_used_as_counts(self):
+        rec=self.bench()
+        rec['result'].update({'instructions_status':'unavailable', 'instructions_count':None,
+                              'instructions_open_errno':13, 'instructions_read_errno':0,
+                              'instructions_thread_count':2})
+        self.check_bench(rec)
+
+    def test_unavailable_instruction_with_forged_count_is_rejected(self):
+        rec=self.bench()
+        rec['result']['instructions_status']='unavailable'
+        rec['result']['instructions_open_errno']=13
+        with self.assertRaises(ValueError): self.check_bench(rec)
 
     def test_cache_positive(self):
         runner.validate_cache(self.cache())

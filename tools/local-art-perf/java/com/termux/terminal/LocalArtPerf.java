@@ -5,7 +5,9 @@ import com.termux.view.TerminalRenderMailbox;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
@@ -39,6 +41,9 @@ public final class LocalArtPerf {
         String workloadPath;
         String warmupPath;
         String cpuLibPath;
+        String receiptPath;
+        int selfCheckIterations = 1_000_000;
+        long perfEventParanoid = Long.MIN_VALUE;
         int frameBytes = 4096;
         int columns = 80;
         int rows = 24;
@@ -63,6 +68,7 @@ public final class LocalArtPerf {
         int cursorCol = -1;
         int cursorRow = -1;
         String transcriptSha256 = "";
+        RunMetrics.Snapshot runMetrics;
     }
 
     public static void main(String[] args) throws Exception {
@@ -71,8 +77,15 @@ public final class LocalArtPerf {
         System.out.println("HARNESS\tmode=" + c.mode + "\tlabel=" + c.label
             + "\tjava=" + System.getProperty("java.vm.name") + " " + System.getProperty("java.vm.version")
             + "\tcpu_source=" + ProcCpu.source());
+        if ("S".equals(c.mode)) {
+            emitResult(runInstructionSelfCheck(c), c);
+            return;
+        }
         if ("C".equals(c.mode)) {
-            System.out.println(SnapshotCacheCheck.runJson(c.columns, c.rows, c.transcriptRows, c.label));
+            RunMetrics.Snapshot metrics = RunMetrics.begin(c.perfEventParanoid);
+            String cache = SnapshotCacheCheck.runJson(c.columns, c.rows, c.transcriptRows, c.label);
+            RunMetrics.finish(metrics);
+            emitResult(RunMetrics.appendJson(cache, metrics), c);
             return;
         }
         if (!"A".equals(c.mode) && !"B".equals(c.mode)) {
@@ -106,7 +119,58 @@ public final class LocalArtPerf {
             stats = runB(frames, c, true);
         }
         stats.workloadBytes = data.length;
-        System.out.println(toJson(c, stats, sha));
+        emitResult(toJson(c, stats, sha), c);
+    }
+
+    private static volatile long selfCheckSink;
+
+    private static String runInstructionSelfCheck(Config c) {
+        if (c.selfCheckIterations <= 0) throw new IllegalArgumentException("self-check iterations must be positive");
+        runKnownLoop(Math.max(10_000, c.selfCheckIterations / 5));
+        RunMetrics.Snapshot metrics = RunMetrics.begin(c.perfEventParanoid);
+        long cpu0 = ProcCpu.processCpuNanos();
+        long wall0 = System.nanoTime();
+        long checksum = runKnownLoop(c.selfCheckIterations);
+        long wall = System.nanoTime() - wall0;
+        long cpu1 = ProcCpu.processCpuNanos();
+        long cpu = cpu0 < 0 || cpu1 < cpu0 ? -1 : cpu1 - cpu0;
+        RunMetrics.finish(metrics);
+        StringBuilder b = new StringBuilder(512);
+        b.append("RESULT_JSON").append((char) 9).append('{');
+        field(b, "kind", "instruction_self_check").append(',');
+        field(b, "layer", "S").append(',');
+        field(b, "art_runtime", System.getProperty("java.vm.name") + " " + System.getProperty("java.vm.version")).append(',');
+        field(b, "cpu_source", ProcCpu.source()).append(',');
+        num(b, "iterations", c.selfCheckIterations).append(',');
+        num(b, "checksum", checksum).append(',');
+        num(b, "cpu_nanos", cpu).append(',');
+        num(b, "wall_nanos", wall).append(',');
+        RunMetrics.appendFields(b, metrics);
+        b.append('}');
+        return b.toString();
+    }
+
+    private static long runKnownLoop(int iterations) {
+        long value = 0x13579BDFL;
+        for (int i = 0; i < iterations; i++) {
+            value = (value * 1664525L + i + 1013904223L) & 0xffffffffL;
+        }
+        selfCheckSink = value;
+        return value;
+    }
+
+    private static void emitResult(String result, Config c) throws IOException {
+        if (c.receiptPath == null || c.receiptPath.length() == 0) {
+            throw new IllegalArgumentException("missing receipt= path; result is not considered complete");
+        }
+        FileOutputStream out = new FileOutputStream(c.receiptPath);
+        try {
+            out.write((result + String.valueOf((char) 10)).getBytes(StandardCharsets.UTF_8));
+            out.flush();
+        } finally {
+            out.close();
+        }
+        System.out.println(result);
     }
 
     // ---------------------------------------------------------------- layer A
@@ -116,6 +180,7 @@ public final class LocalArtPerf {
         TerminalEmulator emulator = new TerminalEmulator(output, c.columns, c.rows, 1, 1,
             c.transcriptRows, new HarnessClient());
         Stats s = new Stats();
+        s.runMetrics = RunMetrics.begin(c.perfEventParanoid);
         long cpu0 = ProcCpu.processCpuNanos();
         long w0 = System.nanoTime();
         for (int i = 0; i < frames.length; i++) {
@@ -124,6 +189,7 @@ public final class LocalArtPerf {
         s.wallNanos = System.nanoTime() - w0;
         long cpu1 = ProcCpu.processCpuNanos();
         s.processCpuNanos = (cpu0 < 0 || cpu1 < 0) ? -1 : (cpu1 - cpu0);
+        RunMetrics.finish(s.runMetrics);
         s.appendCommands = frames.length;
         fillEmulatorState(s, emulator);
         return s;
@@ -163,6 +229,7 @@ public final class LocalArtPerf {
         worker.start();
         consumer.start();
         Stats s = new Stats();
+        s.runMetrics = RunMetrics.begin(c.perfEventParanoid);
         long cpu0 = ProcCpu.processCpuNanos();
         long w0 = System.nanoTime();
         try {
@@ -192,6 +259,7 @@ public final class LocalArtPerf {
             s.wallNanos = System.nanoTime() - w0;
             long cpu1 = ProcCpu.processCpuNanos();
             s.processCpuNanos = (cpu0 < 0 || cpu1 < 0) ? -1 : cpu1-cpu0;
+            RunMetrics.finish(s.runMetrics);
             TerminalParserMetrics.Snapshot snap = worker.getMetricsSnapshot();
             s.appendCommands = snap.appendCommands;
             s.publishedFrames = snap.publishedFrames;
@@ -301,6 +369,9 @@ public final class LocalArtPerf {
             else if ("workload".equals(key)) c.workloadPath = value;
             else if ("warmup".equals(key)) c.warmupPath = value;
             else if ("cpuLib".equals(key)) c.cpuLibPath = value;
+            else if ("receipt".equals(key)) c.receiptPath = value;
+            else if ("iterations".equals(key)) c.selfCheckIterations = Integer.parseInt(value);
+            else if ("perfParanoid".equals(key)) c.perfEventParanoid = Long.parseLong(value);
             else if ("frameBytes".equals(key)) c.frameBytes = Integer.parseInt(value);
             else if ("columns".equals(key)) c.columns = Integer.parseInt(value);
             else if ("rows".equals(key)) c.rows = Integer.parseInt(value);
@@ -326,6 +397,7 @@ public final class LocalArtPerf {
         num(b, "frames", s.appendCommands).append(',');
         field(b, "jit_enabled", c.jit ? "true" : "false").append(',');
         num(b, "art_pid", selfPid()).append(',');
+        field(b, "art_runtime", System.getProperty("java.vm.name") + " " + System.getProperty("java.vm.version")).append(',');
         field(b, "cpu_source", ProcCpu.source()).append(',');
         num(b, "process_cpu_nanos", s.processCpuNanos).append(',');
         num(b, "wall_nanos", s.wallNanos).append(',');
@@ -352,7 +424,8 @@ public final class LocalArtPerf {
         field(b, "transcript_sha256", s.transcriptSha256).append(',');
         num(b, "screen_revision", s.screenRevision).append(',');
         num(b, "cursor_col", s.cursorCol).append(',');
-        num(b, "cursor_row", s.cursorRow);
+        num(b, "cursor_row", s.cursorRow).append(',');
+        RunMetrics.appendFields(b, s.runMetrics);
         b.append('}');
         return b.toString();
     }

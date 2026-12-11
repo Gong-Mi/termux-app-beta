@@ -31,8 +31,7 @@ public final class ProcCpu {
     /** Load the locally built helper (absolute path). Never loads any other library. */
     public static void loadNative(String absolutePath) {
         if (absolutePath == null || absolutePath.length() == 0) {
-            sSource = "proc-stat(no-native-lib)";
-            return;
+            throw new IllegalStateException("JNI_HELPER_LOAD_FAILED: missing absolute helper-library path");
         }
         try {
             System.load(absolutePath);
@@ -40,8 +39,9 @@ public final class ProcCpu {
             sSource = "jni:clock_gettime(CLOCK_PROCESS_CPUTIME_ID)";
         } catch (Throwable t) {
             sNativeLoaded = false;
-            sSource = "proc-stat(native-load-failed:" + t.getClass().getSimpleName() + ")";
-            t.printStackTrace(System.err);
+            sSource = "jni-load-failed:" + t.getClass().getSimpleName();
+            throw new IllegalStateException("JNI_HELPER_LOAD_FAILED: System.load(" + absolutePath + ") threw "
+                + t.getClass().getName() + ": " + t.getMessage(), t);
         }
     }
 
