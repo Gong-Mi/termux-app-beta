@@ -787,6 +787,17 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         mTermuxSessionActivityClient = null;
     }
 
+    /**
+     * Detach the activity client unless a different activity owns it now. A finishing activity can
+     * receive onDestroy() only after a newer activity has already attached its own client; the old
+     * instance must not take the newer one's client away. Without an activity client attached the
+     * detach runs as before and resets the sessions to the service client.
+     */
+    public synchronized void unsetTermuxTerminalSessionClient(TermuxSessionActivityClient owner) {
+        if (mTermuxSessionActivityClient != null && mTermuxSessionActivityClient != owner) return;
+        unsetTermuxTerminalSessionClient();
+    }
+
 
 
 
