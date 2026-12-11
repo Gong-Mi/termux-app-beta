@@ -1,6 +1,6 @@
 # Regression test matrix
 
-Inventory basis: the five requested module source sets (`src/test`, `src/androidTest`, and `src/androidTestVerification`) and the Python test roots (`scripts/test_*.py` and `scripts/tests/`) were enumerated from source at the census cutoff. **Test classes found: 136; test classes listed: 136.** Supplemental rows for non-test bases/entries, host probes, and CI gate scripts are not part of that class count. The source roster was generated from those directories and class declarations, not copied from the previous matrix; the census does not wait for files added after its cutoff.
+Inventory basis: the five requested module source sets (`src/test`, `src/androidTest`, and `src/androidTestVerification`) and the Python test roots (`scripts/test_*.py` and `scripts/tests/`) were enumerated from source at the census cutoff. **Test classes found: 137; test classes listed: 137.** Supplemental rows for non-test bases/entries, host probes, and CI gate scripts are not part of that class count. The source roster was generated from those directories and class declarations, not copied from the previous matrix; the census does not wait for files added after its cutoff.
 
 Evidence labels: **JVM** means pure JVM; **Robolectric** means Android framework behavior simulated on the JVM in a class using `RobolectricTestRunner`; **Android instrumentation** runs with the Android test runner; **bare ART host probe** runs a host-side ART/JNI harness; **Python gate** is a Python test of a gate or evidence parser; **CI gate** is a workflow/source check.
 
@@ -17,6 +17,7 @@ Evidence labels: **JVM** means pure JVM; **Robolectric** means Android framework
 | `RunCommandServiceStopSelfTest` | `app` / Robolectric | The invalid-action path stops the service itself rather than leaving it running. |
 | `TermuxSessionResultAfterActivityDetachTest` | `app` / Robolectric | A detached activity does not prevent the service client from delivering a plugin result exactly once. |
 | `HelpActivityWebViewReleaseTest` | `support_ui` / Robolectric | `HelpActivity.onDestroy()` releases the WebView reference. |
+| `SettingsActivityPreferenceVisibilityTest` | `support_ui` / Robolectric | Preference visibility set from a background thread is applied on the main looper, and a detached fragment leaves it unchanged. |
 | `TermuxTerminalViewClientStopTest` | `support_ui` / Robolectric | A delayed keyboard request is skipped after stop but still runs when the activity is not stopped. |
 | `TerminalSessionExitCoordinatorTest` | `terminal-emulator` / JVM | Process exit, reader completion, pending output, timeout, and duplicate callbacks obey the asserted single-finish ordering. |
 | `SessionAttachFramePublishTest` | `terminal-emulator` / JVM | Attaching a sink to an initialized session publishes the current screen without requiring new PTY output. |
