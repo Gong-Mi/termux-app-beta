@@ -24,7 +24,7 @@ REPO = Path(__file__).resolve().parents[1]
 WORKFLOWS = REPO / ".github" / "workflows"
 sys.path.insert(0, str(WORKFLOWS))
 
-from perf_check_thresholds import BUDGETS, LINE_RE  # noqa: E402
+from perf_check_thresholds import BUDGETS, LINE_RE, TRACKED_BENCHMARKS  # noqa: E402
 
 PERF_CLASS = "com.termux.terminal.PerfBenchmarkTest"
 REPORT_DIR = Path("terminal-emulator") / "build" / "test-results" / "testDebugUnitTest"
@@ -68,16 +68,35 @@ class PerfBudgetGateTest(unittest.TestCase):
             return run_script("perf_check_thresholds.py", str(path), cwd=tmp)
 
     def test_fixture_lines_match_the_real_timing_format(self):
-        for name in BUDGETS:
+        self.assertEqual(len(TRACKED_BENCHMARKS), 9)
+        self.assertEqual(len(BUDGETS), 4)
+        self.assertLessEqual(BUDGETS.keys(), TRACKED_BENCHMARKS)
+        for name in TRACKED_BENCHMARKS:
             self.assertRegex(timing_line(name, 0.5), LINE_RE.pattern, name)
 
     def test_all_tracked_under_budget_passes(self):
-        result = self.check([timing_line(name, 0.01) for name in BUDGETS])
+        result = self.check([timing_line(name, 0.01) for name in TRACKED_BENCHMARKS])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("PERF-OK", result.stdout)
+        self.assertNotIn("PERF-REGRESSION", result.stderr)
+
+    def test_unbudgeted_tracked_benchmarks_are_info_only(self):
+        result = self.check([
+            timing_line(name, 0.01 if name in BUDGETS else 100.0)
+            for name in TRACKED_BENCHMARKS
+        ])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("PERF-OK", result.stdout)
+        self.assertNotIn("PERF-REGRESSION", result.stderr)
+        for name in TRACKED_BENCHMARKS - BUDGETS.keys():
+            with self.subTest(name=name):
+                self.assertRegex(result.stdout, rf"INFO {name} .*\(no budget\)")
+        for name in BUDGETS:
+            with self.subTest(name=name):
+                self.assertIn(f"OK {name}", result.stdout)
 
     def test_over_budget_fails(self):
-        lines = [timing_line(name, 0.01) for name in BUDGETS]
+        lines = [timing_line(name, 0.01) for name in TRACKED_BENCHMARKS]
         lines.append(timing_line("testPerfAsciiBurst", BUDGETS["testPerfAsciiBurst"] * 10))
         result = self.check(lines)
         self.assertEqual(result.returncode, 1)
@@ -85,9 +104,9 @@ class PerfBudgetGateTest(unittest.TestCase):
         self.assertNotIn("PERF-OK", result.stdout)
 
     def test_every_missing_tracked_benchmark_fails(self):
-        for missing in BUDGETS:
+        for missing in TRACKED_BENCHMARKS:
             with self.subTest(missing=missing):
-                lines = [timing_line(name, 0.01) for name in BUDGETS if name != missing]
+                lines = [timing_line(name, 0.01) for name in TRACKED_BENCHMARKS if name != missing]
                 result = self.check(lines)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn("PERF-MISSING", result.stderr)
@@ -96,10 +115,12 @@ class PerfBudgetGateTest(unittest.TestCase):
 
     def test_renamed_benchmark_cannot_carry_the_old_budget(self):
         """perf.yml filters by class, so a renamed method still leaves Gradle green."""
-        lines = [timing_line("testPerfAsciiBurstRenamed", 99.0),
-                 timing_line("testPerfMixedCjkBurst", 0.01),
-                 timing_line("testPerfWorkerSnapshotMailboxMixedCjkBurst", 0.01),
-                 timing_line("testPerfCsiColorBurst", 0.01)]
+        lines = [
+            timing_line(name, 0.01)
+            for name in TRACKED_BENCHMARKS
+            if name != "testPerfAsciiBurst"
+        ]
+        lines.append(timing_line("testPerfAsciiBurstRenamed", 99.0))
         result = self.check(lines)
         self.assertEqual(result.returncode, 1)
         self.assertRegex(result.stderr, r"PERF-MISSING:.*testPerfAsciiBurst;")
@@ -113,7 +134,7 @@ class PerfTimingExtractTest(unittest.TestCase):
         # 25 filler tests slower than every tracked benchmark push the tracked
         # ones out of the "slowest 20" window.
         filler = [(f"testFiller{i:02d}", 0.5, False) for i in range(25)]
-        self.perf_cases = filler + [(name, 0.01, False) for name in BUDGETS]
+        self.perf_cases = filler + [(name, 0.01, False) for name in TRACKED_BENCHMARKS]
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -126,20 +147,31 @@ class PerfTimingExtractTest(unittest.TestCase):
         result = self.extract()
         self.assertEqual(result.returncode, 0, result.stderr)
         text = (self.root / "timing.txt").read_text()
-        for name in BUDGETS:
+        for name in TRACKED_BENCHMARKS:
             self.assertEqual(text.count(name), 1, f"{name} must be listed exactly once")
             line = next(l for l in text.splitlines() if name in l)
             self.assertRegex(line, LINE_RE.pattern)
+            parts = line.strip().split()
+            # Keep the same two-token row contract consumed by perf.yml's compare step.
+            self.assertEqual(len(parts), 2, name)
+            self.assertEqual(parts[0], f"{PERF_CLASS}.{name}", name)
+            self.assertTrue(parts[1].endswith("s"), name)
+            self.assertTrue(parts[1][:-1].replace(".", "").isdigit(), name)
         # The gate consumes what the extractor produced.
         gate = run_script("perf_check_thresholds.py", "timing.txt", cwd=self.root)
         self.assertEqual(gate.returncode, 0, gate.stderr)
+        self.assertIn("PERF-OK", gate.stdout)
+        for name in TRACKED_BENCHMARKS - BUDGETS.keys():
+            self.assertIn(f"INFO {name}", gate.stdout)
+            self.assertIn("(no budget)", gate.stdout)
 
     def test_tracked_benchmark_without_a_junit_record_fails(self):
-        cases = [c for c in self.perf_cases if c[0] != "testPerfCsiColorBurst"]
+        missing = "testPerfTerminalRowSetCharCjk"
+        cases = [c for c in self.perf_cases if c[0] != missing]
         write_report(self.root, "terminal-emulator", PERF_CLASS, cases)
         result = self.extract()
         self.assertEqual(result.returncode, 1)
-        self.assertIn("testPerfCsiColorBurst", result.stderr)
+        self.assertIn(missing, result.stderr)
         self.assertFalse((self.root / "timing.txt").exists(),
                          "no timing file may be written over a benchmark that did not run")
 

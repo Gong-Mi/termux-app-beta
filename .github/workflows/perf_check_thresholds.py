@@ -16,12 +16,14 @@ for CJK; budgets cover both runners):
   testPerfAsciiBurst                              1.0   (measured ~0.21)
   testPerfCsiColorBurst                           0.5   (measured ~0.03)
 
-A tracked benchmark with no line in the timing file FAILS the gate. perf.yml
+All nine PerfBenchmarkTest methods are tracked for presence. Methods without
+measured budgets are reported as INFO only; no threshold is inferred. A
+tracked benchmark with no line in the timing file FAILS the gate. perf.yml
 filters tests by class, so renaming or deleting a benchmark method still
-leaves Gradle green; a warning here would let its budget vanish silently.
+leaves Gradle green; a warning here would let tracking vanish silently.
 perf_extract_timing.py always lists tracked benchmarks, so a missing line
 means the test did not run or was not recorded. Removing a benchmark means
-removing it from BUDGETS in the same change.
+removing it from TRACKED_BENCHMARKS in the same change.
 """
 import re
 import sys
@@ -32,6 +34,17 @@ BUDGETS = {
     "testPerfAsciiBurst": 1.0,
     "testPerfCsiColorBurst": 0.5,
 }
+
+# Presence tracking is intentionally broader than the measured budget map.
+# Keep BUDGETS limited to benchmarks with real measurements; the rest receive
+# structural presence checks only.
+TRACKED_BENCHMARKS = frozenset(BUDGETS) | frozenset({
+    "testPerfTruecolorSgrBurst",
+    "testPerfWorkerSnapshotMailboxAsciiBurst",
+    "testPerfWcWidthCjkLookup",
+    "testPerfTerminalRowSetCharCjk",
+    "testPerfTerminalRowFindStartOfColumnCjk",
+})
 
 LINE_RE = re.compile(r"^\s+([\w.]+)\.([\w]+)\s+([0-9.]+)s$")
 
@@ -53,11 +66,18 @@ def main() -> int:
 
     failed = []
     missing = []
-    for name, budget in sorted(BUDGETS.items()):
+    for name in sorted(TRACKED_BENCHMARKS):
+        budget = BUDGETS.get(name)
         actual = measured.get(name)
         if actual is None:
             missing.append(name)
-            print(f"MISSING {name:45s} no timing record (budget {budget:.1f}s)")
+            if budget is None:
+                print(f"MISSING {name:45s} no timing record (no budget)")
+            else:
+                print(f"MISSING {name:45s} no timing record (budget {budget:.1f}s)")
+            continue
+        if budget is None:
+            print(f"INFO {name:45s} {actual:6.3f}s (no budget)")
             continue
         status = "OK" if actual <= budget else "FAIL"
         if status == "FAIL":
