@@ -407,7 +407,11 @@ public class LocalClientSocket implements Closeable {
 
 
 
-    /** The {@link InputStream} implementation for the {@link LocalClientSocket}. */
+    /**
+     * The {@link InputStream} implementation for the {@link LocalClientSocket}. Closing this read
+     * side must not close the shared duplex socket: the same descriptor may still be needed to send
+     * a response, and the socket owner is responsible for closing it.
+     */
     protected class SocketInputStream extends InputStream {
         private final byte[] mBytes = new byte[1];
 
@@ -453,11 +457,6 @@ public class LocalClientSocket implements Closeable {
                 throw new IOException(error.getErrorMarkdownString());
             }
             return available.value;
-        }
-
-        @Override
-        public void close() throws IOException {
-            LocalClientSocket.this.close();
         }
     }
 

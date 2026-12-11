@@ -1,6 +1,6 @@
 # Regression test matrix
 
-Inventory basis: the five requested module source sets (`src/test`, `src/androidTest`, and `src/androidTestVerification`) and the Python test roots (`scripts/test_*.py` and `scripts/tests/`) were enumerated from source at the census cutoff. **Test classes found: 137; test classes listed: 137.** Supplemental rows for non-test bases/entries, host probes, and CI gate scripts are not part of that class count. The source roster was generated from those directories and class declarations, not copied from the previous matrix; the census does not wait for files added after its cutoff.
+Inventory basis: the five requested module source sets (`src/test`, `src/androidTest`, and `src/androidTestVerification`) and the Python test roots (`scripts/test_*.py` and `scripts/tests/`) were enumerated from source at the census cutoff. **Test classes found: 138; test classes listed: 138.** Supplemental rows for non-test bases/entries, host probes, and CI gate scripts are not part of that class count. The source roster was generated from those directories and class declarations, not copied from the previous matrix; the census does not wait for files added after its cutoff.
 
 Evidence labels: **JVM** means pure JVM; **Robolectric** means Android framework behavior simulated on the JVM in a class using `RobolectricTestRunner`; **Android instrumentation** runs with the Android test runner; **bare ART host probe** runs a host-side ART/JNI harness; **Python gate** is a Python test of a gate or evidence parser; **CI gate** is a workflow/source check.
 
@@ -137,6 +137,7 @@ Evidence labels: **JVM** means pure JVM; **Robolectric** means Android framework
 | `ExampleInstrumentedTest` | `termux-shared` / Android instrumentation | The Android instrumentation context targets the expected application package. |
 | `AppShellStdinAndKillTest` | `termux-shared` / Robolectric | Unused child stdin is closed before waiting, and `killIfExecuting` kills only a command that was executing before failure state was set. |
 | `AmSocketServerWriteFailureTest` | `termux-shared` / Robolectric | A failed error-response socket write does not fall through to a success response and is reported once. |
+| `LocalClientSocketInputCloseTest` | `termux-shared` / Robolectric | Closing a client socket's request stream leaves the shared duplex socket open so the response can still be written. |
 
 ## 7. Performance benchmark
 
@@ -190,6 +191,7 @@ Evidence labels: **JVM** means pure JVM; **Robolectric** means Android framework
 | `terminal-emulator/session-art-behavior` | `terminal-emulator` / bare ART host probe | A real `TerminalSession`, parser worker and emulator over a real PTY to `/system/bin/sh` (no bootstrap): screen text and wide-character positions, SGR styles, cursor movement, exit status, resize after exit, and the ptmx descriptor baseline. |
 | `terminal-view/row-cache-art-behavior` | `terminal-view` / bare ART host probe | With real `RenderNode` objects, the row display-list cache re-records the full frame only on geometry, palette, reverse-video or cursor-style changes, re-records only the cursor or selection rows otherwise, and reuses untouched rows. |
 | `termux-shared/local-socket-behavior` | `termux-shared` / bare ART host probe | Device-side C and ART probes check local-socket accept wakeup, JNI shutdown behavior, and the Java/native path boundary. |
+| `termux-shared/am-socket-art-behavior` | `termux-shared` / bare ART host probe | The real local-socket server answers an `am` request over an abstract socket, keeps serving after a client that disconnects early, and returns its socket descriptors to the baseline. |
 | `tools/local-art-perf` | `tools/local-art-perf` / bare ART host probe | Direct append, worker/mailbox consumption, and snapshot-cache capture are measured and checked against identity-bound ART receipts. |
 | `.github/workflows/verify_tests.py` | `.github/workflows` / CI gate | Required modules must have nonzero JUnit test counts and any reported failures/errors fail the job. |
 | `.github/workflows/perf_check_thresholds.py` | `.github/workflows` / CI gate | All nine tracked benchmarks must be present and under budgets measured in perf run 48728950235; a missing record or an over-budget time fails the job. |

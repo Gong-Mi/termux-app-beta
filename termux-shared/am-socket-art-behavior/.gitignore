@@ -1,0 +1,7 @@
+.work/
+/run-*/
+/android-data/
+*.class
+*.dex
+*.jar
+*.so
