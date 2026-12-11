@@ -1,0 +1,7 @@
+# Keep generated native builds and run receipts out of this source directory.
+/build/
+*.o
+*.so
+*.a
+*.log
+*.out
