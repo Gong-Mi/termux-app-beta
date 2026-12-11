@@ -1,0 +1,6 @@
+# Generated local probe/build artifacts; accepted runs write under scratch.
+.work/
+build/
+*.class
+*.dex
+*.jar
