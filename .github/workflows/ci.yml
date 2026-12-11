@@ -84,6 +84,13 @@ jobs:
           "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;34.0.0" >/dev/null
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
 
+      # The pinned NDK (30.0.15729638) is not preinstalled on the x86 runner
+      # images. AGP downloads it itself, but only after the SDK licenses are
+      # accepted; otherwise the build fails with LicenceNotAcceptedException.
+      - name: Accept Android SDK licenses (x86 runner)
+        if: runner.arch != 'ARM64'
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+
       - name: Run unit tests
         run: |
           if [ "$RUNNER_ARCH" = "ARM64" ]; then
@@ -124,6 +131,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      # Same reason as in the unit-tests job: the pinned NDK is downloaded by
+      # AGP once the SDK licenses are accepted.
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
 
       - name: Set up JDK
         uses: actions/setup-java@v6
