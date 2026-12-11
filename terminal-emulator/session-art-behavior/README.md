@@ -1,62 +1,51 @@
 # TerminalSession real-ART PTY behavior probe
 
-This probe exercises the checkout's real `TerminalSession`, `TerminalParserWorker`, and `TerminalEmulator` under Android's `/system/bin/app_process64`, using the module's real `libtermux.so` and `JNI.createSubprocess()` PTY path. The child is Android's `/system/bin/sh`; it is not an installed Termux app, bootstrap, emulator, or mock PTY.
+This probe exercises the checkout's real `TerminalSession`, `TerminalParserWorker`, and `TerminalEmulator` under Android's `/system/bin/app_process64`, using the module's real `libtermux.so` and `JNI.createSubprocess()`. The child is Android's `/system/bin/sh`; it is not an installed Termux app, bootstrap, emulator, or mock PTY.
 
 ## What it verifies
 
-- The shell is started in an empty per-run scratch working directory with an empty child environment (`String[0]`; the production JNI child path calls `clearenv()` before applying it).
-- The PTY master's live `/proc/self/fdinfo` flags contain `O_NONBLOCK`. Three session-owned PTMX descriptors (master plus the reader/writer duplicates) appear while the session is live.
-- Shell output crosses the production nonblocking PTY reader, `ByteQueue`, `TerminalParserWorker`, and emulator. Parser input/append/CSI/SGR counters and screen cells are checked together.
-- `echo 'ASCII_OK|中文'` appears at the expected cells: ASCII at columns 0–8, `中` at column 9 with width 2, and `文` at column 11.
-- SGR red is stored as foreground color index 1; the inverse SGR flag is present on the next cell.
-- CSI cursor addressing and relative movement leave `C` at row 2, column 5 and the cursor at row 2, column 8 (zero-based).
-- `exit 3` produces the real wait status 3 and exactly one `onSessionFinished` callback. Calling `updateSize()` after that callback does not throw or change the closed session's geometry.
-- After callback/cleanup, the process's PTMX descriptor count returns to its pre-session baseline.
+- An empty per-run working directory and empty child environment (`String[0]`).
+- The PTY master's live `/proc/self/fdinfo` flags contain `O_NONBLOCK`, with three PTMX descriptors while the session is live.
+- Shell output crosses the production PTY reader, `ByteQueue`, `TerminalParserWorker`, and emulator; parser counters and screen cells agree.
+- `ASCII_OK|中文` appears at the expected cells, including the two-column CJK character.
+- SGR foreground/inverse state and CSI cursor movement are decoded correctly.
+- `exit 3` produces the real wait status and exactly one finish callback; `updateSize()` after completion is safe and does not change geometry.
+- PTMX descriptors return to their pre-session baseline after cleanup.
 
 ## Run
 
-From the repository root or any other directory:
-
 ```sh
+./terminal-emulator/session-art-behavior/run.sh --preflight
 ./terminal-emulator/session-art-behavior/run.sh
-```
-
-The runner invokes only these locked, offline Gradle compilation tasks:
-
-```text
-flock ~/.hermes/cache/scratch/gradle-b4.lock bash ./gradlew --offline --console=plain -PndkVersion=30.0.15729638 :terminal-emulator:externalNativeBuildDebug :terminal-emulator:compileDebugJavaWithJavac
-```
-
-It then compiles the Java probe, tries build-tools D8 candidates newest-to-oldest (requiring a real, valid `classes.dex`), packages the DEX in a read-only JAR for `app_process64`, and makes the copied native library read-only. All generated artifacts and the complete run log are kept under a new `~/.hermes/cache/scratch/sa-f/session-art-*/` directory. No Gradle test task is run. No package is installed, removed, or force-stopped; the runner does not use `su` or download anything.
-
-### Negative control
-
-```sh
 ./terminal-emulator/session-art-behavior/run.sh --negative-control
 ```
 
-This deliberately omits the shell's expected ASCII/CJK `echo` command while keeping the rest of the PTY scenario intact. The screen-text assertion must print `FAIL | screen ASCII+CJK cell positions`, the Java probe must return nonzero, and `run.sh` itself must return nonzero. The control also continues through shell exit and cleanup so the remaining witnesses can be read.
+The runner invokes only the offline Gradle compilation tasks `:terminal-emulator:externalNativeBuildDebug` and `:terminal-emulator:compileDebugJavaWithJavac`. It packages the DEX in a read-only JAR and makes the copied native library read-only. The intentional negative control omits the ASCII/CJK shell echo; the screen-text assertion must fail in the ART receipt, and the runner returns nonzero.
+
+## Requirements
+
+- Android/Termux on a device with the repository's compile SDK and a usable `app_process64`; run as the current Termux UID. No package operation, `su`, or download is used.
+- `local.properties` with `sdk.dir` unless overridden by `ANDROID_SDK_ROOT` / `ANDROID_HOME`; the project-declared NDK under the SDK's `ndk/` directory unless `ANDROID_NDK_HOME` / `ANDROID_NDK_ROOT` overrides it.
+- Termux JDK (`JAVAC`, `JAVA`, `JAR`), Gradle wrapper, `flock`, SDK `android.jar`, D8, and the cached `androidx.annotation:annotation:1.3.0` JAR under `GRADLE_USER_HOME` (default `$HOME/.gradle`).
+- `TERMUX_TEST_WORK_ROOT`, `APP_PROCESS`, `D8`, `JAVAC`, `JAVA`, and `JAR` may be overridden. `CC`/`CXX` are available to related native harnesses. D8 falls through candidates until a valid DEX appears.
+- Default output is `${TMPDIR:-$HOME/.cache}/termux-harness/session-art-behavior/`; the Gradle lock is `gradle.lock` inside that work root. Receipts include the canary and probe output, ART UID and isolated runtime paths.
 
 ## Expected successful tail
 
 ```text
-PASS | PTY and nonblocking read path | ... O_NONBLOCK=true ... parser_input_bytes=...
-PASS | screen ASCII+CJK cell positions | ... 中@9(width=2) 文@11
-PASS | SGR foreground and inverse cell style | ... foreground=1 ... inverse=true
-PASS | CSI cursor movement | ... C@row2,col5 cursor=row2,col8
-PASS | exit status and finish callback | ... exit=3 callbacks=1
-PASS | updateSize after session end | ... unchanged geometry=48x8
-PASS | PTMX descriptor baseline | before=... live=... after=...
-SESSION_ART_BEHAVIOR_PASS
-ART_APP_PROCESS_EXIT=0
-RUN_EXIT_CODE=0
+PASS | PTY and nonblocking read path | ... O_NONBLOCK=true ...
+PASS | PTY reader, parser worker, and emulator | ...
+PASS | screen ASCII+CJK cell positions | ... 中 at column 9 width=2 ...
+PASS | SGR foreground and inverse cell style | ...
+PASS | CSI cursor movement | ...
+PASS | exit status and finish callback | ... exit=3 ...
+PASS | updateSize after session end | ... unchanged geometry=48x8->48x8
+PASS | PTMX descriptor baseline | ... baseline_restored=true
+SESSION_ART_BEHAVIOR_PASS proofs=8 failures=0
 ```
 
-The exact PTY count and parser counters are runtime-dependent; the expected checks and terminal marker are not.
+The canary and probe each write a result receipt before the runner accepts a result. The ART subprocess uses an exclusive `ANDROID_DATA`/dalvik-cache, `TMPDIR`, and `java.io.tmpdir`, with `LD_PRELOAD` removed from its environment.
 
 ## Boundaries
 
-- This is a current-Termux-UID `app_process64` component contract, not the installed app, a foreground/UI test, a performance benchmark, or a full ART security sandbox.
-- The terminal child is the real `/system/bin/sh`, but only the harness's fixed, local built-in/`stty` commands are sent. The environment is cleared; no network command or user data is used.
-- PTY, parser, screen-model, callback, post-exit resize, and descriptor behavior are covered. App/service/activity lifecycle, rendering pixels, user interaction, and other shell programs are not.
-- The PTMX live-count and `/proc/self/fdinfo` observations describe this process and this run only; they do not make claims about other processes or device-wide descriptors.
+This is a current-Termux-UID ART component contract, not an installed-app, foreground/UI, performance, or full security-sandbox test. It does not cover Activity/service lifecycle, rendering pixels, user interaction, or other shell programs.

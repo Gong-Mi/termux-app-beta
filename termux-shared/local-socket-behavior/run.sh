@@ -1,31 +1,62 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Red/green local-socket behavior proofs. All generated files stay under a
-# new receipt directory in ~/.hermes/cache/scratch/local-socket-port/.
-set -uo pipefail
+# Red/green local-socket behavior proofs. All generated files stay in TERMUX_TEST_WORK_ROOT.
+set -euo pipefail
+umask 077
 
-HERE="$(cd "$(dirname "$0")" && pwd)"
-REPO="$(cd "$HERE/../.." && pwd)"
-ORIGINAL_HOME="${HOME:?HOME must be set}"
-PREFIX_DIR="${PREFIX:-/data/data/com.termux/files/usr}"
-RECEIPT_ROOT="$ORIGINAL_HOME/.hermes/cache/scratch/local-socket-port"
-mkdir -p "$RECEIPT_ROOT" || exit 2
-RUN_DIR="$(mktemp -d "$RECEIPT_ROOT/run-XXXXXXXX")" || exit 2
+HARNESS_NAME=local-socket-behavior
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
+source "$REPO/terminal-emulator/session-art-behavior/host-test-common.sh"
+th_harness_init "$HARNESS_NAME"
+CANARY_CLASS=com.termux.probe.HarnessCanary
+MAIN_CLASS=com.termux.probe.LocalSocketShutdownProbe
+TARGET="aarch64-unknown-linux-android$COMPILE_SDK_VERSION"
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --preflight ) ]]; then
+    printf 'usage: %s [--preflight]\n' "$0" >&2
+    exit 64
+fi
+if [[ "${1:-}" == --preflight ]]; then
+    th_pf_begin
+    th_pf_need_ndk
+    th_pf_need_clang
+    th_pf_need_clangxx
+    th_pf_need_asan
+    th_pf_path 'readNative fixture' "$HERE/src/read_native_fixture.cpp" file
+    th_pf_path 'abstract socket C probe' "$HERE/src/accept/probe_close_wake.c" file
+    th_pf_path 'Java ART probe' "$HERE/src/java/com/termux/probe/LocalSocketShutdownProbe.java" file
+    th_pf_path 'ART receipt helper' "$HERE/src/java/com/termux/probe/HarnessReceipt.java" file
+    th_pf_path 'ART canary source' "$HERE/src/java/com/termux/probe/HarnessCanary.java" file
+    th_pf_path 'Android log compile stub' "$HERE/src/stubinc/android/log.h" file
+    th_pf_path 'accept shutdown C probe' "$HERE/src/accept/probe_shutdown_wake.c" file
+    th_pf_path 'boundary Java probe' "$HERE/src/boundary/BoundaryDiff.java" file
+    th_pf_path 'native boundary C probe' "$HERE/src/boundary/native_bound.c" file
+    local_ref_status=OK
+    for ref in 'dd9773fc^' dd9773fc '250c844e^' 250c844e '8ae6cd7c^' 8ae6cd7c; do
+        if ! GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 git -C "$REPO" rev-parse --verify "$ref^{commit}" >/dev/null 2>&1; then
+            local_ref_status=MISSING
+        fi
+    done
+    printf 'PREFLIGHT | required local Git revisions | dd9773fc,250c844e,8ae6cd7c parents and commits | %s\n' "$local_ref_status"
+    [[ "$local_ref_status" == OK ]] || PREFLIGHT_FAILED=1
+    th_pf_finish
+    exit $?
+fi
+
+mkdir -p "$WORK_ROOT"
+RUN_DIR="$(mktemp -d "$WORK_ROOT/local-socket-behavior.XXXXXXXX")"
 WORK="$RUN_DIR"
-mkdir -p "$WORK/tmp" "$WORK/home" "$WORK/cache" "$WORK/source" "$WORK/bin"
-export TMPDIR="$WORK/tmp"
-export XDG_CACHE_HOME="$WORK/cache"
-export HOME="$WORK/home"
+mkdir -p "$WORK/tmp" "$WORK/home" "$WORK/cache" "$WORK/source" "$WORK/bin" "$WORK/art/native"
+export TMPDIR="$WORK/tmp" XDG_CACHE_HOME="$WORK/cache" HOME="$WORK/home"
 LOG="$WORK/run.log"
 PROOF_SUMMARY="$WORK/proof-summary.txt"
 : > "$PROOF_SUMMARY"
-exec 3>&1
+exec 3>&1 4>&2
 exec > "$LOG" 2>&1
-
 finish() {
     local rc=$?
     trap - EXIT
     printf 'RECEIPT_DIR=%s\n' "$RUN_DIR" >&3
-    cat "$LOG" >&3
+    while IFS= read -r line || [[ -n "$line" ]]; do printf '%s\n' "$line" >&3; done < "$LOG"
     printf 'RUN_EXIT_CODE=%s\n' "$rc" >&3
     exit "$rc"
 }
@@ -34,76 +65,19 @@ trap finish EXIT
 export GIT_OPTIONAL_LOCKS=0
 printf 'LOCAL_SOCKET_BEHAVIOR_START\n'
 printf 'repo=%s\n' "$REPO"
-printf 'tmpdir=%s\n' "$TMPDIR"
-printf 'receipt=%s\n' "$RUN_DIR"
+printf 'tmpdir=%s\nreceipt=%s\nwork_root=%s\nrun_uid=%s\n' "$TMPDIR" "$RUN_DIR" "$WORK_ROOT" "$HOST_UID"
+printf 'Android=%s sdk=%s target=%s SDK_ROOT=%s NDK_ROOT=%s JNI_INCLUDE=%s\n' \
+       "$ANDROID_RELEASE" "$ANDROID_API" "$TARGET" "$SDK_ROOT" "$NDK_ROOT" "$JNI_INCLUDE"
+printf 'toolchain: CC=%s CXX=%s JAVAC=%s JAVA=%s ANDROID_JAR=%s APP_PROCESS=%s\n' \
+       "$CC" "$CXX" "$JAVAC" "$JAVA" "$ANDROID_JAR" "$APP_PROCESS"
+printf 'toolchain: ASAN_RUNTIME=%s D8_CANDIDATES=%s\n' "$ASAN_RUNTIME" "${D8_CANDIDATES[*]}"
 
-repo_root="$(git -C "$REPO" rev-parse --show-toplevel 2>&1)"
-if [[ "$repo_root" != "$REPO" ]]; then
-    printf 'FAIL | preflight | git root mismatch: %s\n' "$repo_root"
-    exit 2
-fi
+repo_root="$(GIT_OPTIONAL_LOCKS=0 git -C "$REPO" rev-parse --show-toplevel 2>&1)"
+[[ "$repo_root" == "$REPO" ]] || { printf 'FAIL | preflight | git root mismatch: %s\n' "$repo_root"; exit 2; }
 
-SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$ORIGINAL_HOME/android-sdk}}"
-NDK_ROOT="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-$SDK_ROOT/ndk/30.0.15729638}}"
-CXX="${CXX:-$PREFIX_DIR/bin/clang++}"
-CC="${CC:-$PREFIX_DIR/bin/clang}"
-JAVAC="${JAVAC:-$PREFIX_DIR/bin/javac}"
-JAVA="${JAVA:-$PREFIX_DIR/bin/java}"
-D8="${D8:-$PREFIX_DIR/bin/d8}"
-APP_PROCESS="${APP_PROCESS:-/system/bin/app_process64}"
-TARGET="aarch64-unknown-linux-android36"
-JNI_INCLUDE=""
-ANDROID_JAR=""
-
-if [[ -d "$NDK_ROOT" ]]; then
-    jni_header="$(find "$NDK_ROOT" -type f -path '*/sysroot/usr/include/jni.h' -print -quit 2>/dev/null)"
-    [[ -n "$jni_header" ]] && JNI_INCLUDE="$(dirname "$jni_header")"
-fi
-if [[ ! -x "$D8" ]]; then
-    D8=""
-    if [[ -d "$SDK_ROOT/build-tools" ]]; then
-        while IFS= read -r candidate; do D8="$candidate"; done < <(
-            find "$SDK_ROOT/build-tools" -maxdepth 2 -type f -name d8 -print 2>/dev/null | sort -V
-        )
-    fi
-fi
-for candidate in \
-    "$SDK_ROOT/platforms/android-36/android.jar" \
-    "$SDK_ROOT/platforms/android-36.1/android.jar" \
-    "$SDK_ROOT/platforms/android-35/android.jar"; do
-    if [[ -f "$candidate" ]]; then ANDROID_JAR="$candidate"; break; fi
-done
-ASAN_RUNTIME="$(find "$PREFIX_DIR/lib/clang" -type f -name 'libclang_rt.asan.so' -print -quit 2>/dev/null)"
-
-printf 'toolchain: CC=%s CXX=%s JAVAC=%s JAVA=%s D8=%s\n' "$CC" "$CXX" "$JAVAC" "$JAVA" "$D8"
-printf 'toolchain: NDK=%s JNI_INCLUDE=%s ANDROID_JAR=%s ASAN_RUNTIME=%s\n' \
-       "$NDK_ROOT" "$JNI_INCLUDE" "$ANDROID_JAR" "$ASAN_RUNTIME"
-printf 'toolchain: APP_PROCESS=%s\n' "$APP_PROCESS"
-
-preflight_error=0
-for path in "$CC" "$CXX" "$JAVAC" "$JAVA" "$D8" "$APP_PROCESS"; do
-    if [[ -z "$path" || ! -x "$path" ]]; then
-        printf 'missing executable: %s\n' "$path"
-        preflight_error=1
-    fi
-done
-for path in "$JNI_INCLUDE/jni.h" "$ANDROID_JAR" "$ASAN_RUNTIME" "$HERE/src/stubinc/android/log.h"; do
-    if [[ -z "$path" || ! -f "$path" ]]; then
-        printf 'missing required file: %s\n' "$path"
-        preflight_error=1
-    fi
-done
-if ! command -v timeout >/dev/null 2>&1; then
-    printf 'missing required command: timeout\n'
-    preflight_error=1
-fi
-if (( preflight_error )); then
-    printf 'FAIL | readNative ASan | toolchain preflight failed\n' | tee -a "$PROOF_SUMMARY"
-    printf 'FAIL | accept close/shutdown C probes | toolchain preflight failed\n' | tee -a "$PROOF_SUMMARY"
-    printf 'FAIL | bare ART shutdown probe | toolchain preflight failed\n' | tee -a "$PROOF_SUMMARY"
-    printf 'FAIL | Java/native path boundary | toolchain preflight failed\n' | tee -a "$PROOF_SUMMARY"
-    exit 1
-fi
+th_build_canary "$WORK/art" "$HERE/src/java/com/termux/probe/HarnessCanary.java" 26
+th_run_canary "$WORK/art" "$HARNESS_NAME" "$CANARY_CLASS" "$WORK/art/native"
+cat "$WORK/art/canary.receipt"
 
 {
     printf 'repo_head=%s\n' "$(git -C "$REPO" rev-parse HEAD)"
@@ -169,11 +143,11 @@ if (( read_build_ok )); then
     set +e
     (ulimit -c 0; ASAN_OPTIONS='abort_on_error=1:detect_leaks=0' \
         LD_LIBRARY_PATH="$ASAN_DIR:$PREFIX_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-        timeout 15s "$read_red_bin") > "$read_red_log" 2>&1
+        "$TIMEOUT" 15s "$read_red_bin") > "$read_red_log" 2>&1
     read_red_rc=$?
     (ulimit -c 0; ASAN_OPTIONS='abort_on_error=1:detect_leaks=0' \
         LD_LIBRARY_PATH="$ASAN_DIR:$PREFIX_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-        timeout 15s "$read_green_bin") > "$read_green_log" 2>&1
+        "$TIMEOUT" 15s "$read_green_bin") > "$read_green_log" 2>&1
     read_green_rc=$?
     red_witness="$(grep -E 'ERROR: AddressSanitizer: heap-buffer-overflow|WRITE of size 4|Java_com_termux_shared_net_socket_local_LocalSocketManager_readNative' "$read_red_log" | tr '\n' ';' | sed 's/;$//')"
     green_witness="$(grep -F 'SURVIVED_OK' "$read_green_log" | tail -n 1)"
@@ -210,9 +184,9 @@ if ! "$CC" --target="$TARGET" -D_GNU_SOURCE -std=c11 -O2 -Wall -Wextra -pthread 
 fi
 if (( accept_build_ok )); then
     set +e
-    timeout 8s "$accept_red_bin" > "$accept_red_log" 2>&1
+    "$TIMEOUT" 8s "$accept_red_bin" > "$accept_red_log" 2>&1
     accept_red_rc=$?
-    timeout 8s "$accept_green_bin" > "$accept_green_log" 2>&1
+    "$TIMEOUT" 8s "$accept_green_bin" > "$accept_green_log" 2>&1
     accept_green_rc=$?
     close_witness="$(grep -F 'RESULT:' "$accept_red_log" | tail -n 1)"
     shutdown_witness="$(grep -F 'RESULT:' "$accept_green_log" | tail -n 1)"
@@ -242,56 +216,56 @@ for arm in red green; do
     fi
 done
 if (( art_build_ok )); then
-    mkdir -p "$WORK/art/classes" "$WORK/art/dex" "$WORK/art/android-data/dalvik-cache"
+    mkdir -p "$WORK/art/classes" "$WORK/art/dex"
     mapfile -t JAVA_SOURCES < <(find "$HERE/src/java" -type f -name '*.java' -print | sort)
     if ! "$JAVAC" -source 8 -target 8 -J-Duser.home="$WORK/home" \
-            -d "$WORK/art/classes" "${JAVA_SOURCES[@]}" > "$WORK/art/javac.log" 2>&1; then
+            -cp "$ANDROID_JAR" -d "$WORK/art/classes" "${JAVA_SOURCES[@]}" > "$WORK/art/javac.log" 2>&1; then
         art_build_ok=0
         cat "$WORK/art/javac.log"
     fi
     if (( art_build_ok )); then
         mapfile -t CLASS_FILES < <(find "$WORK/art/classes" -type f -name '*.class' -print | sort)
-        if ! "$D8" --lib "$ANDROID_JAR" --min-api 26 --output "$WORK/art/dex" \
-                "${CLASS_FILES[@]}" > "$WORK/art/d8.log" 2>&1 || \
-           [[ ! -f "$WORK/art/dex/classes.dex" ]]; then
+        if ! th_d8_classes "$WORK/art/dex" 26 "${CLASS_FILES[@]}"; then
             art_build_ok=0
-            cat "$WORK/art/d8.log"
+            printf 'ART D8 candidates emitted no valid DEX\n'
+        else
+            cp "$DEX_RESULT" "$WORK/art/classes.dex"
+            if ! th_package_dex "$WORK/art/classes.dex" "$WORK/art/probe.jar"; then art_build_ok=0; fi
         fi
     fi
 fi
 if (( art_build_ok )); then
-    if ! chmod 0444 "$WORK/art/red/liblocal-socket.so" "$WORK/art/green/liblocal-socket.so" "$WORK/art/dex/classes.dex"; then
+    if ! chmod 0444 "$WORK/art/red/liblocal-socket.so" "$WORK/art/green/liblocal-socket.so"; then
         art_build_ok=0
-        printf 'could not make ART DEX/native libraries read-only\n'
+        printf 'could not make ART native libraries read-only\n'
     fi
 fi
 if (( art_build_ok )); then
     art_red_log="$WORK/art-red.log"
     art_green_log="$WORK/art-green.log"
     set +e
-    ANDROID_DATA="$WORK/art/android-data" ANDROID_ROOT=/system \
-        ANDROID_RUNTIME_ROOT=/apex/com.android.runtime \
-        CLASSPATH="$WORK/art/dex/classes.dex" \
-        LD_LIBRARY_PATH="$WORK/art/red:$PREFIX_DIR/lib" \
-        timeout 12s "$APP_PROCESS" /system/bin com.termux.probe.LocalSocketShutdownProbe \
-        "$WORK/art/red/liblocal-socket.so" red > "$art_red_log" 2>&1
+    th_run_app_process "$WORK/art" "$WORK/art/probe.jar" "$WORK/art/red" \
+        "$WORK/art/red.receipt" "$art_red_log" 12 "$MAIN_CLASS" \
+        "$WORK/art/red/liblocal-socket.so" red
     art_red_rc=$?
-    ANDROID_DATA="$WORK/art/android-data" ANDROID_ROOT=/system \
-        ANDROID_RUNTIME_ROOT=/apex/com.android.runtime \
-        CLASSPATH="$WORK/art/dex/classes.dex" \
-        LD_LIBRARY_PATH="$WORK/art/green:$PREFIX_DIR/lib" \
-        timeout 12s "$APP_PROCESS" /system/bin com.termux.probe.LocalSocketShutdownProbe \
-        "$WORK/art/green/liblocal-socket.so" green > "$art_green_log" 2>&1
+    th_run_app_process "$WORK/art" "$WORK/art/probe.jar" "$WORK/art/green" \
+        "$WORK/art/green.receipt" "$art_green_log" 12 "$MAIN_CLASS" \
+        "$WORK/art/green/liblocal-socket.so" green
     art_green_rc=$?
-    art_red_witness="$(grep -E 'ART_RED_WITNESS|ART_RED_MISMATCH|PROBE_FAIL|PROBE_ERROR' "$art_red_log" | tail -n 1)"
-    art_green_witness="$(grep -E 'ART_GREEN_WITNESS|ART_GREEN_FAIL|PROBE_FAIL|PROBE_ERROR' "$art_green_log" | tail -n 1)"
-    if [[ "$art_red_rc" == 0 ]] && grep -qF 'ART_RED_WITNESS: accept STILL BLOCKED after close-only' "$art_red_log" && \
-       [[ "$art_green_rc" == 0 ]] && grep -qF 'ART_GREEN_WITNESS: shutdown woke accept with EINVAL; repeated accept also exits' "$art_green_log" && \
-       grep -qF 'blocked accept returned: retval=-1 errno=22' "$art_green_log" && \
-       grep -qF 'repeat accept: retval=-1 errno=22' "$art_green_log"; then
+    set -e
+    if [[ -s "$WORK/art/red.receipt" ]]; then cat "$WORK/art/red.receipt"; fi
+    if [[ -s "$WORK/art/green.receipt" ]]; then cat "$WORK/art/green.receipt"; fi
+    art_red_witness="$(grep -E 'ART_RED_WITNESS|ART_RED_MISMATCH|PROBE_FAIL|PROBE_ERROR' "$WORK/art/red.receipt" | tail -n 1 || true)"
+    art_green_witness="$(grep -E 'ART_GREEN_WITNESS|ART_GREEN_FAIL|PROBE_FAIL|PROBE_ERROR' "$WORK/art/green.receipt" | tail -n 1 || true)"
+    if [[ "$art_red_rc" == 0 && -s "$WORK/art/red.receipt" ]] && \
+       grep -qF 'ART_RED_WITNESS: accept STILL BLOCKED after close-only' "$WORK/art/red.receipt" && \
+       [[ "$art_green_rc" == 0 && -s "$WORK/art/green.receipt" ]] && \
+       grep -qF 'ART_GREEN_WITNESS: shutdown woke accept with EINVAL; repeated accept also exits' "$WORK/art/green.receipt" && \
+       grep -qF 'blocked accept returned: retval=-1 errno=22' "$WORK/art/green.receipt" && \
+       grep -qF 'repeat accept: retval=-1 errno=22' "$WORK/art/green.receipt"; then
         mark PASS 'bare ART real liblocal-socket.so RED/GREEN' "RED exit=$art_red_rc $art_red_witness; GREEN exit=$art_green_rc $art_green_witness"
     else
-        mark FAIL 'bare ART real liblocal-socket.so RED/GREEN' "RED exit=$art_red_rc $art_red_witness; GREEN exit=$art_green_rc $art_green_witness"
+        mark FAIL 'bare ART real liblocal-socket.so RED/GREEN' "RED exit=$art_red_rc [$art_red_witness]; GREEN exit=$art_green_rc [$art_green_witness]"
     fi
 else
     mark FAIL 'bare ART real liblocal-socket.so RED/GREEN' "native/JVM/dex build failed; see $WORK/art/"
@@ -396,5 +370,6 @@ if (( failure )); then
     printf 'LOCAL_SOCKET_BEHAVIOR_FAIL\n'
     exit 1
 fi
-printf 'LOCAL_SOCKET_BEHAVIOR_PASS\n'
+printf 'LOCAL_SOCKET_BEHAVIOR_PASS\n' | tee -a "$PROOF_SUMMARY"
+grep -qF 'LOCAL_SOCKET_BEHAVIOR_PASS' "$PROOF_SUMMARY" || exit 1
 exit 0

@@ -1,34 +1,60 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Host-side RED/GREEN PTY cleanup proof; all outputs stay in scratch.
-set -uo pipefail
+# Host-side RED/GREEN PTY cleanup proof; output is scoped to TERMUX_TEST_WORK_ROOT.
+set -euo pipefail
+umask 077
 
-HERE="$(cd "$(dirname "$0")" && pwd)"
-REPO="$(cd "$HERE/../.." && pwd)"
-ORIGINAL_HOME="${HOME:?HOME must be set}"
-PREFIX_DIR="${PREFIX:-/data/data/com.termux/files/usr}"
-SCRATCH_ROOT="$ORIGINAL_HOME/.hermes/cache/scratch/sa-c"
+HARNESS_NAME=jni-fault-injection
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
+source "$REPO/terminal-emulator/session-art-behavior/host-test-common.sh"
+th_harness_init "$HARNESS_NAME"
 SOURCE_PATH="terminal-emulator/src/main/jni/termux.c"
 RED_REF="${RED_REF:-2cabd33f}"
 GREEN_REF="${GREEN_REF:-4df66f70}"
-TARGET="aarch64-unknown-linux-android36"
-CC="${CC:-$PREFIX_DIR/bin/clang}"
-NDK_ROOT="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-$ORIGINAL_HOME/android-sdk/ndk/30.0.15729638}}"
+TARGET="aarch64-unknown-linux-android$COMPILE_SDK_VERSION"
+ASAN_DIR="$(dirname "$ASAN_RUNTIME")"
+CANARY_CLASS=com.termux.harness.HarnessCanary
 
-mkdir -p "$SCRATCH_ROOT" || exit 2
-RUN_DIR="$(mktemp -d "$SCRATCH_ROOT/jni-fault-run-XXXXXXXX")" || exit 2
-mkdir -p "$RUN_DIR/tmp" "$RUN_DIR/source" "$RUN_DIR/bin" "$RUN_DIR/logs" || exit 2
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --preflight ) ]]; then
+    printf 'usage: %s [--preflight]\n' "$0" >&2
+    exit 64
+fi
+if [[ "${1:-}" == --preflight ]]; then
+    th_pf_begin
+    th_pf_need_ndk
+    th_pf_need_clang
+    th_pf_need_asan
+    th_pf_path 'fault fixture C source' "$HERE/src/fault_injection_fixture.c" file
+    th_pf_path 'source extraction Python tool' "$HERE/src/extract_subprocess.py" file
+    th_pf_path 'ART canary source' "$HERE/src/canary/com/termux/harness/HarnessCanary.java" file
+    th_pf_path 'ART receipt helper' "$HERE/src/canary/com/termux/harness/HarnessReceipt.java" file
+    ref_status=OK
+    for ref in "$RED_REF" "$GREEN_REF"; do
+        if ! GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 git -C "$REPO" rev-parse --verify "$ref^{commit}" >/dev/null 2>&1; then
+            ref_status=MISSING
+        fi
+    done
+    printf 'PREFLIGHT | RED/GREEN source revisions | %s %s | %s\n' "$RED_REF" "$GREEN_REF" "$ref_status"
+    [[ "$ref_status" == OK ]] || PREFLIGHT_FAILED=1
+    th_pf_finish
+    exit $?
+fi
+
+mkdir -p "$WORK_ROOT"
+RUN_DIR="$(mktemp -d "$WORK_ROOT/jni-fault-injection.XXXXXXXX")"
+mkdir -p "$RUN_DIR/tmp" "$RUN_DIR/home" "$RUN_DIR/source" "$RUN_DIR/bin" "$RUN_DIR/logs" "$RUN_DIR/native"
 export TMPDIR="$RUN_DIR/tmp"
 LOG="$RUN_DIR/run.log"
 SUMMARY="$RUN_DIR/proof-summary.txt"
 : > "$SUMMARY"
-exec 3>&1
+printf 'RUN_UID=%s\n' "$HOST_UID" >> "$SUMMARY"
+exec 3>&1 4>&2
 exec > "$LOG" 2>&1
-
 finish() {
     local rc=$?
     trap - EXIT
     printf 'RECEIPT_DIR=%s\n' "$RUN_DIR" >&3
-    cat "$LOG" >&3
+    if [[ -f "$LOG" ]]; then while IFS= read -r line || [[ -n "$line" ]]; do printf '%s\n' "$line" >&3; done < "$LOG"; fi
     printf 'RUN_EXIT_CODE=%s\n' "$rc" >&3
     exit "$rc"
 }
@@ -42,50 +68,16 @@ mark() {
 }
 
 printf 'JNI_FAULT_INJECTION_START\n'
-printf 'repo=%s\n' "$REPO"
-printf 'tmpdir=%s\n' "$TMPDIR"
-printf 'red_ref=%s green_ref=%s target=%s\n' "$RED_REF" "$GREEN_REF" "$TARGET"
+printf 'repo=%s\nbranch=%s\nhead=%s\n' "$REPO" "$(git -C "$REPO" branch --show-current)" "$(git -C "$REPO" rev-parse HEAD)"
+printf 'work_root=%s\nreceipt=%s\nrun_uid=%s\n' "$WORK_ROOT" "$RUN_DIR" "$HOST_UID"
+printf 'Android=%s sdk=%s target=%s NDK=%s JNI_INCLUDE=%s\n' "$ANDROID_RELEASE" "$ANDROID_API" "$TARGET" "$NDK_ROOT" "$JNI_INCLUDE"
+printf 'clang=%s ASAN_RUNTIME=%s\n' "$CC" "$ASAN_RUNTIME"
 
 repo_root="$(GIT_OPTIONAL_LOCKS=0 git -C "$REPO" rev-parse --show-toplevel 2>&1)"
-if [[ "$repo_root" != "$REPO" ]]; then
-    for site in grantpt unlockpt ptsname_r fork; do
-        mark FAIL "$site failure" "repository root mismatch: $repo_root"
-    done
-    exit 2
-fi
-
-JNI_HEADER=""
-if [[ -d "$NDK_ROOT" ]]; then
-    JNI_HEADER="$(find "$NDK_ROOT" -type f -name jni.h -print -quit 2>/dev/null)"
-fi
-JNI_INCLUDE=""
-[[ -n "$JNI_HEADER" ]] && JNI_INCLUDE="$(dirname "$JNI_HEADER")"
-ASAN_RUNTIME="$(find "$PREFIX_DIR/lib/clang" -type f -name 'libclang_rt.asan-aarch64-android.so' -print -quit 2>/dev/null)"
-ASAN_DIR=""
-[[ -n "$ASAN_RUNTIME" ]] && ASAN_DIR="$(dirname "$ASAN_RUNTIME")"
-TIMEOUT="$(command -v timeout 2>/dev/null || true)"
-
-preflight_error=0
-for path in "$CC" "$JNI_INCLUDE/jni.h" "$ASAN_RUNTIME" "$HERE/src/fault_injection_fixture.c" "$HERE/src/extract_subprocess.py"; do
-    if [[ -z "$path" || ! -e "$path" ]]; then
-        printf 'missing required input: %s\n' "$path"
-        preflight_error=1
-    fi
-done
-if ! command -v python3 >/dev/null 2>&1; then
-    printf 'missing required command: python3\n'
-    preflight_error=1
-fi
-if [[ -z "$TIMEOUT" ]]; then
-    printf 'missing required command: timeout\n'
-    preflight_error=1
-fi
-if (( preflight_error )); then
-    for site in grantpt unlockpt ptsname_r fork; do
-        mark FAIL "$site failure" "toolchain preflight failed"
-    done
-    exit 2
-fi
+[[ "$repo_root" == "$REPO" ]] || { printf 'FAIL | repository root mismatch: %s\n' "$repo_root"; exit 2; }
+th_build_canary "$RUN_DIR" "$HERE/src/canary/com/termux/harness/HarnessCanary.java" 26
+th_run_canary "$RUN_DIR" "$HARNESS_NAME" "$CANARY_CLASS" "$RUN_DIR/native:$PREFIX_DIR/lib"
+cat "$RUN_DIR/canary.receipt"
 
 red_commit="$(GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 git -C "$REPO" rev-parse --verify "$RED_REF^{commit}" 2>/dev/null || true)"
 green_commit="$(GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 git -C "$REPO" rev-parse --verify "$GREEN_REF^{commit}" 2>/dev/null || true)"
@@ -118,7 +110,7 @@ for arm_ref in "red $RED_REF" "green $GREEN_REF"; do
         source_error=1
         continue
     fi
-    if ! python3 "$HERE/src/extract_subprocess.py" "$raw_source" "$extracted" \
+    if ! "$PYTHON" "$HERE/src/extract_subprocess.py" "$raw_source" "$extracted" \
             > "$arm_dir/extract.log" 2>&1; then
         printf 'function extraction failed for %s ref=%s\n' "$arm" "$ref"
         cat "$arm_dir/extract.log"
@@ -200,9 +192,13 @@ for site in grantpt unlockpt ptsname_r fork; do
     fi
 done
 
+for site in grantpt unlockpt ptsname_r fork; do
+    grep -qF "PASS | $site failure |" "$SUMMARY" || failure=1
+done
 if (( failure )); then
     printf 'JNI_FAULT_INJECTION_FAIL\n'
     exit 1
 fi
-printf 'JNI_FAULT_INJECTION_PASS\n'
+printf 'JNI_FAULT_INJECTION_PASS\n' | tee -a "$SUMMARY"
+grep -qF 'JNI_FAULT_INJECTION_PASS' "$SUMMARY" || exit 1
 exit 0

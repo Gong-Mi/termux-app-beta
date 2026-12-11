@@ -1,177 +1,135 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # Build and run the row-cache contract under this device's Android ART.
 set -euo pipefail
+umask 077
 
-HERE="$(cd "$(dirname "$0")" && pwd)"
-REPO="$(cd "$HERE/../.." && pwd)"
-HOME_DIR="${HOME:?HOME is required}"
-SCRATCH_BASE="$HOME_DIR/.hermes/cache/scratch"
-OUT_ROOT="$SCRATCH_BASE/sa-h"
-GRADLE_LOCK="$SCRATCH_BASE/gradle-b4.lock"
-MODE="${1:-all}"
-MAIN_CLASS="com.termux.view.TerminalRowNodeCacheArtBehavior"
+HARNESS_NAME=row-cache-art-behavior
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
+source "$REPO/terminal-emulator/session-art-behavior/host-test-common.sh"
+th_harness_init "$HARNESS_NAME"
+MAIN_CLASS=com.termux.view.TerminalRowNodeCacheArtBehavior
+CANARY_CLASS=com.termux.view.HarnessCanary
 SOURCE="$HERE/src/com/termux/view/TerminalRowNodeCacheArtBehavior.java"
-APP_PROCESS="/system/bin/app_process64"
-
+MODE=all
+if [[ $# -gt 1 ]]; then printf 'usage: %s [--preflight|--negative-control]\n' "$0" >&2; exit 64; fi
+if [[ $# -eq 1 ]]; then MODE="$1"; fi
 case "$MODE" in
-    all|--negative-control) ;;
-    *) echo "usage: $0 [--negative-control]" >&2; exit 2 ;;
+    all|--negative-control|--preflight) ;;
+    *) printf 'usage: %s [--preflight|--negative-control]\n' "$0" >&2; exit 64 ;;
 esac
+if [[ "$MODE" == --preflight ]]; then
+    th_pf_begin
+    th_pf_need_gradle
+    th_pf_path 'row-cache probe source' "$SOURCE" file
+    th_pf_path 'row-cache receipt helper' "$HERE/src/com/termux/view/HarnessReceipt.java" file
+    th_pf_path 'row-cache canary source' "$HERE/src/com/termux/view/HarnessCanary.java" file
+    th_pf_finish
+    exit $?
+fi
 
-# Bind all temporary output to the task-authorized scratch tree, not the inherited Termux TMPDIR.
-export TMPDIR="$SCRATCH_BASE"
-mkdir -p "$OUT_ROOT" "$SCRATCH_BASE"
-OUT="$(mktemp -d "$OUT_ROOT/row-cache-art.XXXXXXXX")"
+mkdir -p "$WORK_ROOT"
+OUT="$(mktemp -d "$WORK_ROOT/row-cache-art.XXXXXXXX")"
 WORK="$OUT/build"
-mkdir -p "$WORK" "$WORK/probe-classes" "$WORK/runtime" "$WORK/home" "$WORK/tmp" \
-    "$WORK/android-data/dalvik-cache/arm64"
-printf 'RECEIPT_DIR=%s\n' "$OUT"
-
-SDK="$(sed -n 's/^sdk.dir=//p' "$REPO/local.properties" | head -n 1)"
-[ -n "$SDK" ] || { echo "sdk.dir missing in $REPO/local.properties" >&2; exit 2; }
-ANDROID_JAR=""
-while IFS= read -r candidate; do
-    if [ -f "$candidate" ]; then ANDROID_JAR="$candidate"; break; fi
-done < <(printf '%s\n' "$SDK"/platforms/android-*/android.jar | sort -V -r)
-[ -n "$ANDROID_JAR" ] || { echo "no Android platform android.jar under $SDK/platforms" >&2; exit 2; }
-
-if [ ! -x "$APP_PROCESS" ]; then
-    echo "missing executable: $APP_PROCESS" >&2
-    exit 2
-fi
-command -v flock >/dev/null 2>&1 || { echo "flock is required for the Gradle lock" >&2; exit 2; }
-command -v d8 >/dev/null 2>&1 || true
-
-# Only the two explicitly authorized Java compile tasks; no test/assemble task is run.
-if (cd "$REPO" && flock "$GRADLE_LOCK" bash ./gradlew --offline --console=plain \
-        -PndkVersion=30.0.15729638 \
-        :terminal-view:compileDebugJavaWithJavac \
-        :terminal-emulator:compileDebugJavaWithJavac) >"$OUT/gradle.log" 2>&1; then
-    cat "$OUT/gradle.log"
-else
-    rc=$?
-    cat "$OUT/gradle.log"
-    echo "Gradle class compilation failed: exit=$rc" >&2
+mkdir -p "$WORK/probe-classes" "$WORK/runtime" "$WORK/home" "$WORK/tmp" \
+    "$WORK/android-data/dalvik-cache/arm64" "$OUT/cache" "$WORK/native"
+export XDG_CACHE_HOME="$OUT/cache"
+LOG="$OUT/run.log"
+exec 3>&1 4>&2
+exec >"$LOG" 2>&1
+finish() {
+    local rc=$?
+    trap - EXIT
+    exec 1>&3 2>&4
+    printf 'RECEIPT_DIR=%s\n' "$OUT"
+    if [[ -f "$LOG" ]]; then while IFS= read -r line || [[ -n "$line" ]]; do printf '%s\n' "$line"; done < "$LOG"; fi
+    printf 'RUN_EXIT_CODE=%s\n' "$rc"
     exit "$rc"
-fi
+}
+trap finish EXIT
+printf 'ROW_CACHE_ART_START\nrepo=%s\nhead=%s\nwork_root=%s\nrun_uid=%s\n' \
+    "$REPO" "$(git -C "$REPO" rev-parse HEAD)" "$WORK_ROOT" "$HOST_UID"
+printf 'Android=%s sdk=%s android_jar=%s app_process=%s mode=%s\n' \
+    "$ANDROID_RELEASE" "$ANDROID_API" "$ANDROID_JAR" "$APP_PROCESS" "$MODE"
 
+if ! th_gradle :terminal-view:compileDebugJavaWithJavac :terminal-emulator:compileDebugJavaWithJavac >"$OUT/gradle.log" 2>&1; then
+    cat "$OUT/gradle.log"
+    printf 'FAIL | locked offline Java compilation\n'
+    exit 1
+fi
+cat "$OUT/gradle.log"
 VIEW_CLASSES="$REPO/terminal-view/build/intermediates/javac/debug/compileDebugJavaWithJavac/classes"
 EMULATOR_CLASSES="$REPO/terminal-emulator/build/intermediates/javac/debug/compileDebugJavaWithJavac/classes"
-[ -f "$VIEW_CLASSES/com/termux/view/TerminalRenderer.class" ] || { echo "TerminalRenderer.class missing: $VIEW_CLASSES" >&2; exit 2; }
-[ -f "$VIEW_CLASSES/com/termux/view/TerminalRowNodeCache.class" ] || { echo "TerminalRowNodeCache.class missing: $VIEW_CLASSES" >&2; exit 2; }
-[ -f "$EMULATOR_CLASSES/com/termux/terminal/TerminalEmulator.class" ] || { echo "TerminalEmulator.class missing: $EMULATOR_CLASSES" >&2; exit 2; }
+[[ -f "$VIEW_CLASSES/com/termux/view/TerminalRenderer.class" ]] || { printf 'FAIL | TerminalRenderer.class missing\n'; exit 2; }
+[[ -f "$VIEW_CLASSES/com/termux/view/TerminalRowNodeCache.class" ]] || { printf 'FAIL | TerminalRowNodeCache.class missing\n'; exit 2; }
+[[ -f "$EMULATOR_CLASSES/com/termux/terminal/TerminalEmulator.class" ]] || { printf 'FAIL | TerminalEmulator.class missing\n'; exit 2; }
 
-javac -source 8 -target 8 -cp "$VIEW_CLASSES:$EMULATOR_CLASSES:$ANDROID_JAR" \
-    -d "$WORK/probe-classes" "$SOURCE" >"$OUT/javac.log" 2>&1 || {
-        rc=$?
-        cat "$OUT/javac.log"
-        echo "Probe javac failed: exit=$rc" >&2
-        exit "$rc"
-    }
+"$JAVAC" -source 8 -target 8 -cp "$VIEW_CLASSES:$EMULATOR_CLASSES:$ANDROID_JAR" \
+    -d "$WORK/probe-classes" "$SOURCE" "$HERE/src/com/termux/view/HarnessReceipt.java" \
+    >"$OUT/javac.log" 2>&1
 cat "$OUT/javac.log"
-
-jar cf "$WORK/terminal-view-classes.jar" -C "$VIEW_CLASSES" .
-jar cf "$WORK/terminal-emulator-classes.jar" -C "$EMULATOR_CLASSES" .
-jar cf "$WORK/row-cache-probe-classes.jar" -C "$WORK/probe-classes" .
-
-D8_CANDIDATES=()
-while IFS= read -r candidate; do
-    [ -x "$candidate" ] && D8_CANDIDATES+=("$candidate")
-done < <(printf '%s\n' "$SDK"/build-tools/*/d8 | sort -V -r)
-[ "${#D8_CANDIDATES[@]}" -gt 0 ] || { echo "no executable d8 found under $SDK/build-tools" >&2; exit 2; }
-
-DEX_OUT=""
-D8_TRY=0
-for candidate in "${D8_CANDIDATES[@]}"; do
-    D8_TRY=$((D8_TRY + 1))
-    attempt="$WORK/d8-attempt-$D8_TRY"
-    mkdir -p "$attempt"
-    echo "[d8] trying $candidate"
-    set +e
-    "$candidate" --lib "$ANDROID_JAR" --min-api 29 --output "$attempt" \
-        "$WORK/terminal-emulator-classes.jar" \
-        "$WORK/terminal-view-classes.jar" \
-        "$WORK/row-cache-probe-classes.jar" >"$OUT/d8-$D8_TRY.log" 2>&1
-    d8_rc=$?
-    set -e
-    cat "$OUT/d8-$D8_TRY.log"
-    if [ "$d8_rc" -eq 0 ] && [ -s "$attempt/classes.dex" ] && \
-       python3 - "$attempt/classes.dex" <<'PY'
-import os, struct, sys
-p = sys.argv[1]
-with open(p, 'rb') as f:
-    header = f.read(36)
-if len(header) < 36 or header[:4] != b'dex\n':
-    raise SystemExit(1)
-if struct.unpack_from('<I', header, 32)[0] != os.path.getsize(p):
-    raise SystemExit(1)
-PY
-    then
-        DEX_OUT="$attempt"
-        break
-    fi
-    echo "[d8] rejected $candidate (exit=$d8_rc, absent/invalid classes.dex)"
-done
-[ -n "$DEX_OUT" ] || { echo "all d8 candidates failed to produce a valid classes.dex" >&2; exit 2; }
-
-cp "$DEX_OUT/classes.dex" "$WORK/runtime/classes.dex"
-(cd "$WORK/runtime" && jar cf "$WORK/row-cache-art-runtime.jar" classes.dex)
+"$JAR" cf "$WORK/terminal-view-classes.jar" -C "$VIEW_CLASSES" .
+"$JAR" cf "$WORK/terminal-emulator-classes.jar" -C "$EMULATOR_CLASSES" .
+"$JAR" cf "$WORK/row-cache-probe-classes.jar" -C "$WORK/probe-classes" .
+if ! th_d8_classes "$WORK/d8" 29 "$WORK/terminal-emulator-classes.jar" \
+    "$WORK/terminal-view-classes.jar" "$WORK/row-cache-probe-classes.jar"; then
+    printf 'FAIL | D8 candidates did not produce valid DEX\n'
+    exit 2
+fi
+cp "$DEX_RESULT" "$WORK/runtime/classes.dex"
+"$JAR" cf "$WORK/row-cache-art-runtime.jar" -C "$WORK/runtime" classes.dex
 chmod 0444 "$WORK/runtime/classes.dex" "$WORK/row-cache-art-runtime.jar"
+[[ -r "$WORK/row-cache-art-runtime.jar" && ! -w "$WORK/row-cache-art-runtime.jar" ]] || {
+    printf 'FAIL | ART DEX JAR is writable\n'; exit 2;
+}
+th_build_canary "$WORK" "$HERE/src/com/termux/view/HarnessCanary.java" 29
+th_run_canary "$WORK" "$HARNESS_NAME" "$CANARY_CLASS" "$WORK/native"
+cat "$WORK/canary.receipt"
 
-run_app_process() {
-    local log="$1"
-    shift
+run_art() {
+    local receipt="$1" log="$2"
+    shift 2
+    local rc=0
     set +e
-    env -u LD_PRELOAD -u LD_LIBRARY_PATH \
-        ANDROID_ROOT=/system \
-        ANDROID_DATA="$WORK/android-data" \
-        HOME="$WORK/home" \
-        TMPDIR="$WORK/tmp" \
-        PATH=/system/bin \
-        CLASSPATH="$WORK/row-cache-art-runtime.jar" \
-        "$APP_PROCESS" /system/bin "$MAIN_CLASS" "$@" >"$log" 2>&1
-    APP_RC=$?
+    th_run_app_process "$WORK" "$WORK/row-cache-art-runtime.jar" "$WORK/native" \
+        "$receipt" "$log" 60 "$MAIN_CLASS" "$@"
+    rc=$?
     set -e
-    cat "$log"
+    printf '%s\n' "$rc"
 }
 
-if [ "$MODE" = "--negative-control" ]; then
-    run_app_process "$OUT/negative-control.log" --negative-control
-    if [ "$APP_RC" -eq 0 ] || ! grep -Fq 'NEGATIVE_CONTROL_ASSERTION_CAUGHT | paletteEqual=true' "$OUT/negative-control.log"; then
-        echo "negative control did not fail through the intended unchanged-palette assertion (exit=$APP_RC)" >&2
+if [[ "$MODE" == --negative-control ]]; then
+    NEGATIVE_RC="$(run_art "$OUT/negative-control.receipt" "$OUT/negative-control.stdout.log" --negative-control)"
+    cat "$OUT/negative-control.receipt"
+    if [[ "$NEGATIVE_RC" -eq 0 ]] || ! grep -Fq 'NEGATIVE_CONTROL_ASSERTION_CAUGHT | paletteEqual=true' "$OUT/negative-control.receipt"; then
+        printf 'FAIL | negative control | expected unchanged-palette assertion was not caught; child exit=%s\n' "$NEGATIVE_RC"
         exit 1
     fi
-    echo "NEGATIVE_CONTROL_INTENTIONAL_NONZERO_EXIT=$APP_RC"
-    sha256sum "$SOURCE" "$WORK/runtime/classes.dex" "$WORK/row-cache-art-runtime.jar" \
-        "$OUT/negative-control.log" >"$OUT/SHA256SUMS"
-    exit "$APP_RC"
+    printf 'NEGATIVE_CONTROL_INTENTIONAL_NONZERO_EXIT=%s\n' "$NEGATIVE_RC"
+    exit "$NEGATIVE_RC"
 fi
 
-run_app_process "$OUT/positive.log"
-if [ "$APP_RC" -ne 0 ] || ! grep -Fq 'TERMINAL_ROW_NODE_CACHE_ART_PASS' "$OUT/positive.log"; then
-    echo "positive ART behavior probe failed or omitted its completion marker (exit=$APP_RC)" >&2
+POSITIVE_RC="$(run_art "$OUT/positive.receipt" "$OUT/positive.stdout.log")"
+cat "$OUT/positive.receipt"
+if [[ "$POSITIVE_RC" -ne 0 ]] || ! grep -Fq 'TERMINAL_ROW_NODE_CACHE_ART_PASS' "$OUT/positive.receipt" || \
+   ! grep -Fq 'PASS | renderer font metrics | char_width=' "$OUT/positive.receipt" || \
+   grep -Fq 'TERMINAL_ROW_NODE_CACHE_ART_FAIL' "$OUT/positive.receipt"; then
+    printf 'FAIL | positive ART receipt | missing required font/PASS witness or nonzero exit=%s\n' "$POSITIVE_RC"
     exit 1
 fi
-
-run_app_process "$OUT/negative-control.log" --negative-control
-if [ "$APP_RC" -eq 0 ] || ! grep -Fq 'NEGATIVE_CONTROL_ASSERTION_CAUGHT | paletteEqual=true' "$OUT/negative-control.log"; then
-    echo "negative control did not fail through the intended unchanged-palette assertion (exit=$APP_RC)" >&2
+NEGATIVE_RC="$(run_art "$OUT/negative-control.receipt" "$OUT/negative-control.stdout.log" --negative-control)"
+cat "$OUT/negative-control.receipt"
+if [[ "$NEGATIVE_RC" -eq 0 ]] || ! grep -Fq 'NEGATIVE_CONTROL_ASSERTION_CAUGHT | paletteEqual=true' "$OUT/negative-control.receipt"; then
+    printf 'FAIL | negative control | expected unchanged-palette assertion was not caught; child exit=%s\n' "$NEGATIVE_RC"
     exit 1
 fi
-echo "PASS | negative control | unchanged palette triggered the intentionally false full-redraw assertion; child exit=$APP_RC"
-echo "TERMINAL_ROW_NODE_CACHE_ART_PASS"
-
+printf 'PASS | negative control | unchanged palette triggered the intentionally false full-redraw assertion; child exit=%s\n' "$NEGATIVE_RC" | tee -a "$OUT/proof-summary.txt"
+printf 'TERMINAL_ROW_NODE_CACHE_ART_PASS\n' | tee -a "$OUT/proof-summary.txt"
 {
-    printf 'repo=%s\n' "$REPO"
-    printf 'branch=%s\n' "$(git -C "$REPO" branch --show-current)"
-    printf 'head=%s\n' "$(git -C "$REPO" rev-parse HEAD)"
-    printf 'android_jar=%s\n' "$ANDROID_JAR"
-    printf 'd8=%s\n' "$candidate"
-    printf 'app_process=%s\n' "$APP_PROCESS"
-    printf 'negative_control_exit=%s\n' "$APP_RC"
-} >"$OUT/receipt.txt"
-sha256sum "$SOURCE" "$WORK/runtime/classes.dex" "$WORK/row-cache-art-runtime.jar" \
-    "$OUT/positive.log" "$OUT/negative-control.log" "$OUT/gradle.log" \
-    >"$OUT/SHA256SUMS"
-printf 'ART_RECEIPT=%s\n' "$OUT/receipt.txt"
+    printf 'RUN_UID=%s\n' "$HOST_UID"
+    sha256sum "$SOURCE" "$WORK/runtime/classes.dex" "$WORK/row-cache-art-runtime.jar" \
+        "$OUT/positive.receipt" "$OUT/negative-control.receipt" "$OUT/gradle.log"
+} >"$OUT/SHA256SUMS"
+printf 'ART_RECEIPT=%s/positive.receipt\n' "$OUT"
 printf 'ART_SHA256SUMS=%s\n' "$OUT/SHA256SUMS"
+exit 0

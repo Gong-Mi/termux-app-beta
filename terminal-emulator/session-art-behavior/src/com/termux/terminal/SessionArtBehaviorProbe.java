@@ -28,6 +28,7 @@ public final class SessionArtBehaviorProbe {
     private SessionArtBehaviorProbe() { }
 
     public static void main(String[] args) {
+        HarnessReceipt.start("session-art-behavior");
         int exitCode = 2;
         try {
             if (args.length != 2) throw new IllegalArgumentException("expected <scratch-cwd> <negative-control-0-or-1>");

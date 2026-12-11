@@ -40,6 +40,7 @@ public final class TerminalRowNodeCacheArtBehavior {
     private TerminalRowNodeCacheArtBehavior() { }
 
     public static void main(String[] args) {
+        HarnessReceipt.start("row-cache-art-behavior");
         try {
             Context context = bootstrapAndroidRuntime();
             System.out.println("RUNTIME=Android " + Build.VERSION.RELEASE
@@ -98,6 +99,7 @@ public final class TerminalRowNodeCacheArtBehavior {
         append(emulator, "ROW00000\r\nROW11111\r\nROW22222\r\nROW33333\033[?25l");
 
         TerminalRenderer renderer = new TerminalRenderer(20, Typeface.MONOSPACE);
+        assertRendererFontMetrics(renderer);
         TerminalRenderFrame previous = capture(emulator, null, -1, -1, -1, -1);
         RenderResult result = render(renderer, previous, INITIAL_CANVAS_WIDTH);
         assertFull("first invocation", renderer, previous, result);
@@ -249,6 +251,7 @@ public final class TerminalRowNodeCacheArtBehavior {
         TerminalEmulator emulator = newEmulator(INITIAL_COLUMNS, INITIAL_ROWS, cursorStyle);
         append(emulator, "NEGCTRL0\r\nNEGCTRL1\r\nNEGCTRL2\r\nNEGCTRL3\033[?25l");
         TerminalRenderer renderer = new TerminalRenderer(20, Typeface.MONOSPACE);
+        assertRendererFontMetrics(renderer);
 
         TerminalRenderFrame first = capture(emulator, null, -1, -1, -1, -1);
         RenderResult firstResult = render(renderer, first, INITIAL_CANVAS_WIDTH);
@@ -448,6 +451,16 @@ public final class TerminalRowNodeCacheArtBehavior {
         } catch (Exception e) {
             throw new AssertionError("cannot read " + target.getClass().getName() + "." + fieldName, e);
         }
+    }
+
+    private static void assertRendererFontMetrics(TerminalRenderer renderer) {
+        float width = renderer.mFontWidth;
+        int lineHeight = renderer.mFontLineSpacing;
+        System.out.println("FONT_METRICS | char_width=" + width + " line_height=" + lineHeight);
+        require(width > 0f && lineHeight > 0,
+            "system-font initialization did not produce positive TerminalRenderer metrics: width="
+                + width + " lineHeight=" + lineHeight);
+        System.out.println("PASS | renderer font metrics | char_width=" + width + " line_height=" + lineHeight);
     }
 
     private static void printPass(String name, RenderResult result, String witness) {

@@ -1,241 +1,148 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # Run the real termux-shared am/local-socket path under Android app_process64.
 set -euo pipefail
+umask 077
 
-HERE="$(cd "$(dirname "$0")" && pwd)"
-REPO="$(cd "$HERE/../.." && pwd)"
-ORIGINAL_HOME="${HOME:?HOME must be set}"
-PREFIX_DIR="${PREFIX:-/data/data/com.termux/files/usr}"
-SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$ORIGINAL_HOME/android-sdk}}"
-RECEIPT_ROOT="$ORIGINAL_HOME/.hermes/cache/scratch/sa-i"
-APP_PROCESS="${APP_PROCESS:-/system/bin/app_process64}"
-JAVAC="${JAVAC:-$PREFIX_DIR/bin/javac}"
-JAR="${JAR:-$PREFIX_DIR/bin/jar}"
-JAVA="${JAVA:-$PREFIX_DIR/bin/java}"
-CC="${CC:-$PREFIX_DIR/bin/clang}"
-NDK_ROOT="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-$SDK_ROOT/ndk/30.0.15729638}}"
-JNI_INCLUDE="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include"
-ANDROID_JAR=""
-D8_CANDIDATES=()
+HARNESS_NAME=am-socket-art-behavior
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
+source "$REPO/terminal-emulator/session-art-behavior/host-test-common.sh"
+th_harness_init "$HARNESS_NAME"
+UNZIP="$(th_resolve_tool UNZIP unzip)"
+MAIN_CLASS=com.termux.probe.AmSocketArtProbe
+CANARY_CLASS=com.termux.probe.HarnessCanary
 
-mkdir -p "$RECEIPT_ROOT"
-RUN_DIR="$(mktemp -d "$RECEIPT_ROOT/am-socket-art-XXXXXXXX")"
-mkdir -p "$RUN_DIR/tmp" "$RUN_DIR/home" "$RUN_DIR/cache" "$RUN_DIR/classes" \
-    "$RUN_DIR/dexout" "$RUN_DIR/native" "$RUN_DIR/in" "$RUN_DIR/android-data/dalvik-cache"
-export TMPDIR="$RUN_DIR/tmp"
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --preflight ) ]]; then
+    printf 'usage: %s [--preflight]\n' "$0" >&2
+    exit 64
+fi
+if [[ "${1:-}" == --preflight ]]; then
+    th_pf_begin
+    th_pf_need_ndk
+    th_pf_need_clang
+    th_pf_need_gradle
+    th_pf_path 'unzip' "$UNZIP" exec
+    th_pf_path 'abstract socket native source' "$HERE/src/native/abstract_socket_client.c" file
+    th_pf_path 'generated termux-shared R.jar' "$REPO/termux-shared/build/intermediates/compile_r_class_jar/debug/generateDebugRFile/R.jar" file
+    th_pf_path 'prebuilt arm64 liblocal-socket.so' "$(find "$REPO/termux-shared/build/intermediates/cxx/Debug" -type f -path '*/obj/local/arm64-v8a/liblocal-socket.so' -print -quit 2>/dev/null)" file
+    th_pf_path 'cached termux-am-library v2.0.0' "$(find "$GRADLE_USER_HOME/caches/modules-2/files-2.1/com.termux/termux-am-library/v2.0.0" -type f -name 'termux-am-library-v2.0.0.aar' -print -quit 2>/dev/null)" file
+    th_pf_path 'cached hiddenapibypass 6.1' "$(find "$GRADLE_USER_HOME/caches/modules-2/files-2.1/org.lsposed.hiddenapibypass/hiddenapibypass/6.1" -type f -name 'hiddenapibypass-6.1.aar' -print -quit 2>/dev/null)" file
+    th_pf_path 'cached Guava 24.1-jre' "$(find "$GRADLE_USER_HOME/caches/modules-2/files-2.1/com.google.guava/guava/24.1-jre" -type f -name 'guava-24.1-jre.jar' -print -quit 2>/dev/null)" file
+    th_pf_path 'am ART probe source' "$HERE/src/com/termux/probe/AmSocketArtProbe.java" file
+    th_pf_path 'am package manager fixture' "$HERE/src/com/termux/probe/ProbePackageManager.java" file
+    th_pf_path 'ART receipt helper' "$HERE/src/com/termux/probe/HarnessReceipt.java" file
+    th_pf_path 'ART canary source' "$HERE/src/com/termux/probe/HarnessCanary.java" file
+    th_pf_finish
+    exit $?
+fi
+
+mkdir -p "$WORK_ROOT"
+RUN_DIR="$(mktemp -d "$WORK_ROOT/am-socket-art-behavior.XXXXXXXX")"
+mkdir -p "$RUN_DIR"/{tmp,home,cache,classes,dexout,native,in,android-data/dalvik-cache/arm64}
 export XDG_CACHE_HOME="$RUN_DIR/cache"
 LOG="$RUN_DIR/run.log"
-exec 3>&1
+exec 3>&1 4>&2
 exec >"$LOG" 2>&1
-
 finish() {
     local rc=$?
     trap - EXIT
-    printf 'RUN_EXIT_CODE=%s\n' "$rc" >> "$LOG"
     printf 'RECEIPT_DIR=%s\n' "$RUN_DIR" >&3
-    while IFS= read -r line || [[ -n "$line" ]]; do printf '%s\n' "$line" >&3; done < "$LOG"
+    if [[ -f "$LOG" ]]; then while IFS= read -r line || [[ -n "$line" ]]; do printf '%s\n' "$line" >&3; done < "$LOG"; fi
+    printf 'RUN_EXIT_CODE=%s\n' "$rc" >&3
     exit "$rc"
 }
 trap finish EXIT
 
-fail() {
-    printf 'FAIL | %s\n' "$*"
-    exit 2
-}
-
+fail() { printf 'FAIL | %s\n' "$*"; exit 2; }
 printf 'AM_SOCKET_ART_BEHAVIOR_START\n'
-printf 'repo=%s\n' "$REPO"
-printf 'receipt=%s\n' "$RUN_DIR"
-printf 'tmpdir=%s\n' "$TMPDIR"
+printf 'repo=%s\nbranch=%s\nhead=%s\nreceipt=%s\nwork_root=%s\nrun_uid=%s\n' \
+    "$REPO" "$(git -C "$REPO" branch --show-current)" "$(git -C "$REPO" rev-parse HEAD)" "$RUN_DIR" "$WORK_ROOT" "$HOST_UID"
+printf 'Android=%s sdk=%s SDK_ROOT=%s NDK_ROOT=%s ANDROID_JAR=%s APP_PROCESS=%s\n' \
+    "$ANDROID_RELEASE" "$ANDROID_API" "$SDK_ROOT" "$NDK_ROOT" "$ANDROID_JAR" "$APP_PROCESS"
 
-repo_root="$(git -C "$REPO" rev-parse --show-toplevel 2>&1)" || fail "git root lookup failed: $repo_root"
-[[ "$repo_root" == "$REPO" ]] || fail "git root mismatch: $repo_root"
-repo_head="$(git -C "$REPO" rev-parse HEAD 2>&1)" || fail "could not record repo HEAD: $repo_head"
-printf 'repo_head=%s\n' "$repo_head"
-
-for candidate in \
-    "$SDK_ROOT/platforms/android-36/android.jar" \
-    "$SDK_ROOT/platforms/android-36.1/android.jar" \
-    "$SDK_ROOT/platforms/android-35/android.jar"; do
-    if [[ -f "$candidate" ]]; then ANDROID_JAR="$candidate"; break; fi
-done
-[[ -n "$ANDROID_JAR" ]] || fail "no supported android.jar under $SDK_ROOT/platforms"
-
-if [[ -n "${D8:-}" ]]; then
-    D8_CANDIDATES=("$D8")
-else
-    while IFS= read -r candidate; do D8_CANDIDATES+=("$candidate"); done < <(
-        find "$SDK_ROOT/build-tools" -maxdepth 2 -type f -name d8 -print 2>/dev/null | sort -V -r
-    )
-fi
-((${#D8_CANDIDATES[@]} > 0)) || fail "no d8 found under $SDK_ROOT/build-tools"
-
-TERMUX_AM_AAR=""
-for candidate in "$ORIGINAL_HOME"/.gradle/caches/modules-2/files-2.1/com.termux/termux-am-library/v2.0.0/*/termux-am-library-v2.0.0.aar; do
-    if [[ -f "$candidate" ]]; then TERMUX_AM_AAR="$candidate"; break; fi
-done
-[[ -n "$TERMUX_AM_AAR" ]] || fail "cached termux-am-library v2.0.0 AAR missing; network access is intentionally disabled"
-
-HIDDEN_API_AAR=""
-for candidate in "$ORIGINAL_HOME"/.gradle/caches/modules-2/files-2.1/org.lsposed.hiddenapibypass/hiddenapibypass/6.1/*/hiddenapibypass-6.1.aar; do
-    if [[ -f "$candidate" ]]; then HIDDEN_API_AAR="$candidate"; break; fi
-done
-[[ -n "$HIDDEN_API_AAR" ]] || fail "cached hiddenapibypass 6.1 AAR missing; network access is intentionally disabled"
-
-GUAVA_JAR=""
-for candidate in "$ORIGINAL_HOME"/.gradle/caches/modules-2/files-2.1/com.google.guava/guava/24.1-jre/*/guava-24.1-jre.jar; do
-    if [[ -f "$candidate" ]]; then GUAVA_JAR="$candidate"; break; fi
-done
-[[ -n "$GUAVA_JAR" ]] || fail "cached Guava 24.1-jre jar missing; network access is intentionally disabled"
-
-mapfile -t NATIVE_CANDIDATES < <(
-    find "$REPO/termux-shared/build/intermediates/cxx/Debug" -type f \
-        -path '*/obj/local/arm64-v8a/liblocal-socket.so' -print 2>/dev/null | sort
-)
-((${#NATIVE_CANDIDATES[@]} > 0)) || fail "prebuilt termux-shared arm64 liblocal-socket.so missing (native Gradle builds are outside this probe)"
-NATIVE_LIBRARY="${NATIVE_CANDIDATES[${#NATIVE_CANDIDATES[@]}-1]}"
-
-preflight_error=0
-for executable in "$JAVAC" "$JAR" "$CC" "$APP_PROCESS"; do
-    if [[ ! -x "$executable" ]]; then
-        printf 'missing executable: %s\n' "$executable"
-        preflight_error=1
-    fi
-done
-for executable in "$PREFIX_DIR/bin/unzip" "$PREFIX_DIR/bin/timeout" "$PREFIX_DIR/bin/flock" "$PREFIX_DIR/bin/chmod"; do
-    if [[ ! -x "$executable" ]]; then
-        printf 'missing executable: %s\n' "$executable"
-        preflight_error=1
-    fi
-done
-if [[ ! -f "$REPO/gradlew" || ! -f "$REPO/termux-shared/build/intermediates/compile_r_class_jar/debug/generateDebugRFile/R.jar" || ! -f "$JNI_INCLUDE/jni.h" || ! -f "$HERE/src/native/abstract_socket_client.c" ]]; then
-    printf 'missing gradlew, generated termux-shared R.jar, NDK jni.h, or abstract socket client source\n'
-    preflight_error=1
-fi
-if (( preflight_error )); then
-    printf 'FAIL | preflight | required tool or generated resource missing\n'
-    exit 2
-fi
-
-cd "$REPO"
-set +e
-flock "$ORIGINAL_HOME/.hermes/cache/scratch/gradle-b4.lock" \
-    bash ./gradlew --offline --console=plain -PndkVersion=30.0.15729638 \
-    :termux-shared:compileDebugJavaWithJavac > "$RUN_DIR/gradle-compile.log" 2>&1
-gradle_rc=$?
-set -e
-if (( gradle_rc != 0 )); then
-    printf 'FAIL | Gradle compileDebugJavaWithJavac | exit=%s; see %s\n' "$gradle_rc" "$RUN_DIR/gradle-compile.log"
-    exit 1
-fi
-printf 'PASS | Gradle compileDebugJavaWithJavac | offline, locked, exit=0\n'
-
-SHARED_CLASSES="$REPO/termux-shared/build/intermediates/javac/debug/compileDebugJavaWithJavac/classes"
+TERMUX_AM_AAR="$(find "$GRADLE_USER_HOME/caches/modules-2/files-2.1/com.termux/termux-am-library/v2.0.0" \
+    -type f -name 'termux-am-library-v2.0.0.aar' -print 2>/dev/null | sort | tail -n 1)"
+HIDDEN_API_AAR="$(find "$GRADLE_USER_HOME/caches/modules-2/files-2.1/org.lsposed.hiddenapibypass/hiddenapibypass/6.1" \
+    -type f -name 'hiddenapibypass-6.1.aar' -print 2>/dev/null | sort | tail -n 1)"
+GUAVA_JAR="$(find "$GRADLE_USER_HOME/caches/modules-2/files-2.1/com.google.guava/guava/24.1-jre" \
+    -type f -name 'guava-24.1-jre.jar' -print 2>/dev/null | sort | tail -n 1)"
+[[ -n "$TERMUX_AM_AAR" ]] || fail 'cached termux-am-library v2.0.0 AAR missing; network access is disabled'
+[[ -n "$HIDDEN_API_AAR" ]] || fail 'cached hiddenapibypass 6.1 AAR missing; network access is disabled'
+[[ -n "$GUAVA_JAR" ]] || fail 'cached Guava 24.1-jre jar missing; network access is disabled'
 R_JAR="$REPO/termux-shared/build/intermediates/compile_r_class_jar/debug/generateDebugRFile/R.jar"
-[[ -d "$SHARED_CLASSES" ]] || fail "compiled termux-shared classes missing: $SHARED_CLASSES"
 [[ -f "$R_JAR" ]] || fail "generated termux-shared R.jar missing: $R_JAR"
+NATIVE_LIBRARY="$(find "$REPO/termux-shared/build/intermediates/cxx/Debug" -type f \
+    -path '*/obj/local/arm64-v8a/liblocal-socket.so' -print 2>/dev/null | sort | tail -n 1)"
+[[ -n "$NATIVE_LIBRARY" && -f "$NATIVE_LIBRARY" ]] || fail 'prebuilt termux-shared arm64 liblocal-socket.so missing'
 
+if ! th_gradle :termux-shared:compileDebugJavaWithJavac >"$RUN_DIR/gradle-compile.log" 2>&1; then
+    cat "$RUN_DIR/gradle-compile.log"
+    fail 'locked offline Gradle compileDebugJavaWithJavac failed'
+fi
+cat "$RUN_DIR/gradle-compile.log"
+SHARED_CLASSES="$REPO/termux-shared/build/intermediates/javac/debug/compileDebugJavaWithJavac/classes"
+[[ -d "$SHARED_CLASSES" ]] || fail "compiled termux-shared classes missing: $SHARED_CLASSES"
 "$JAR" cf "$RUN_DIR/in/termux-shared.jar" -C "$SHARED_CLASSES" .
-"$PREFIX_DIR/bin/unzip" -p "$TERMUX_AM_AAR" classes.jar > "$RUN_DIR/in/termux-am.jar"
-"$PREFIX_DIR/bin/unzip" -p "$HIDDEN_API_AAR" classes.jar > "$RUN_DIR/in/hiddenapibypass.jar"
+"$UNZIP" -p "$TERMUX_AM_AAR" classes.jar > "$RUN_DIR/in/termux-am.jar"
+"$UNZIP" -p "$HIDDEN_API_AAR" classes.jar > "$RUN_DIR/in/hiddenapibypass.jar"
 cp "$GUAVA_JAR" "$RUN_DIR/in/guava.jar"
-[[ -s "$RUN_DIR/in/termux-am.jar" && -s "$RUN_DIR/in/hiddenapibypass.jar" && -s "$RUN_DIR/in/guava.jar" ]] || fail "could not stage cached runtime dependency jars"
+[[ -s "$RUN_DIR/in/termux-am.jar" && -s "$RUN_DIR/in/hiddenapibypass.jar" && -s "$RUN_DIR/in/guava.jar" ]] || fail 'could not stage cached runtime dependencies'
 
-mapfile -t JAVA_SOURCES < <(find "$HERE/src" -type f -name '*.java' -print | sort)
-((${#JAVA_SOURCES[@]} == 2)) || fail "expected exactly two owned Java sources; found ${#JAVA_SOURCES[@]}"
-set +e
+mapfile -t JAVA_SOURCES < <(find "$HERE/src/com/termux/probe" -type f -name '*.java' -print | sort)
+[[ ${#JAVA_SOURCES[@]} -ge 4 ]] || fail "expected production probe, receipt, canary, and package-manager Java sources; found ${#JAVA_SOURCES[@]}"
 "$JAVAC" -source 8 -target 8 -Xlint:-options \
     -cp "$SHARED_CLASSES:$R_JAR:$RUN_DIR/in/termux-am.jar:$RUN_DIR/in/guava.jar:$ANDROID_JAR" \
-    -d "$RUN_DIR/classes" "${JAVA_SOURCES[@]}" > "$RUN_DIR/javac.log" 2>&1
-javac_rc=$?
-set -e
-if (( javac_rc != 0 )); then
-    printf 'FAIL | javac probe sources | exit=%s\n' "$javac_rc"
-    while IFS= read -r line || [[ -n "$line" ]]; do printf '%s\n' "$line"; done < "$RUN_DIR/javac.log"
-    exit 1
-fi
+    -d "$RUN_DIR/classes" "${JAVA_SOURCES[@]}" >"$RUN_DIR/javac.log" 2>&1
+cat "$RUN_DIR/javac.log"
 "$JAR" cf "$RUN_DIR/in/probe.jar" -C "$RUN_DIR/classes" .
 
-D8_SELECTED=""
-d8_index=0
-for candidate in "${D8_CANDIDATES[@]}"; do
-    d8_index=$((d8_index + 1))
-    [[ -x "$candidate" ]] || { printf 'D8 candidate not executable: %s\n' "$candidate"; continue; }
-    rm -rf "$RUN_DIR/dexout"
-    mkdir -p "$RUN_DIR/dexout"
-    d8_log="$RUN_DIR/d8-$d8_index.log"
-    set +e
-    "$candidate" --lib "$ANDROID_JAR" --min-api 26 --output "$RUN_DIR/dexout" \
-        "$RUN_DIR/in/termux-shared.jar" "$R_JAR" "$RUN_DIR/in/termux-am.jar" \
-        "$RUN_DIR/in/hiddenapibypass.jar" "$RUN_DIR/in/guava.jar" "$RUN_DIR/in/probe.jar" > "$d8_log" 2>&1
-    d8_rc=$?
-    set -e
-    if (( d8_rc == 0 )) && [[ -s "$RUN_DIR/dexout/classes.dex" ]]; then
-        D8_SELECTED="$candidate"
-        break
-    fi
-    printf 'D8 produced no usable classes.dex: candidate=%s exit=%s log=%s\n' "$candidate" "$d8_rc" "$d8_log"
-done
-[[ -n "$D8_SELECTED" ]] || fail "all newest-first d8 candidates failed to emit a nonempty classes.dex"
-printf 'PASS | D8 output verified | tool=%s dex_bytes=%s\n' "$D8_SELECTED" "$(stat -c %s "$RUN_DIR/dexout/classes.dex")"
-
-cp "$RUN_DIR/dexout/classes.dex" "$RUN_DIR/classes.dex"
-"$JAR" cf "$RUN_DIR/classes.jar" -C "$RUN_DIR" classes.dex
-cp "$NATIVE_LIBRARY" "$RUN_DIR/native/liblocal-socket.so"
-set +e
-"$CC" --target=aarch64-unknown-linux-android36 -std=c11 -O2 -fPIC -shared \
-    -I"$JNI_INCLUDE" "$HERE/src/native/abstract_socket_client.c" \
-    -o "$RUN_DIR/native/libam-socket-client.so" > "$RUN_DIR/native-client-build.log" 2>&1
-native_client_rc=$?
-set -e
-if (( native_client_rc != 0 )); then
-    printf 'FAIL | abstract socket client connector build | exit=%s\n' "$native_client_rc"
-    while IFS= read -r line || [[ -n "$line" ]]; do printf '%s\n' "$line"; done < "$RUN_DIR/native-client-build.log"
-    exit 1
+if ! th_d8_classes "$RUN_DIR/dexout" 26 "$RUN_DIR/in/termux-shared.jar" "$R_JAR" \
+        "$RUN_DIR/in/termux-am.jar" "$RUN_DIR/in/hiddenapibypass.jar" "$RUN_DIR/in/guava.jar" "$RUN_DIR/in/probe.jar"; then
+    fail 'all D8 candidates failed to emit a valid classes.dex'
 fi
-chmod 0444 "$RUN_DIR/classes.dex" "$RUN_DIR/classes.jar" \
-    "$RUN_DIR/native/liblocal-socket.so" "$RUN_DIR/native/libam-socket-client.so"
-for readonly_file in "$RUN_DIR/classes.dex" "$RUN_DIR/classes.jar" \
-    "$RUN_DIR/native/liblocal-socket.so" "$RUN_DIR/native/libam-socket-client.so"; do
+cp "$DEX_RESULT" "$RUN_DIR/classes.dex"
+th_package_dex "$RUN_DIR/classes.dex" "$RUN_DIR/classes.jar"
+cp "$NATIVE_LIBRARY" "$RUN_DIR/native/liblocal-socket.so"
+if ! "$CC" --target="aarch64-unknown-linux-android$COMPILE_SDK_VERSION" -std=c11 -O2 -fPIC -shared \
+    -I"$JNI_INCLUDE" "$HERE/src/native/abstract_socket_client.c" \
+    -o "$RUN_DIR/native/libam-socket-client.so" >"$RUN_DIR/native-client-build.log" 2>&1; then
+    cat "$RUN_DIR/native-client-build.log"
+    fail 'abstract socket client connector build failed'
+fi
+chmod 0444 "$RUN_DIR/classes.dex" "$RUN_DIR/classes.jar" "$RUN_DIR/native/liblocal-socket.so" "$RUN_DIR/native/libam-socket-client.so"
+for readonly_file in "$RUN_DIR/classes.dex" "$RUN_DIR/classes.jar" "$RUN_DIR/native/liblocal-socket.so" "$RUN_DIR/native/libam-socket-client.so"; do
     mode="$(stat -c %a "$readonly_file")"
     [[ "$mode" == 444 ]] || fail "ART input is not read-only: $readonly_file mode=$mode"
 done
 printf 'ART_INPUTS_READ_ONLY=true dex=%s local_socket_native=%s abstract_client_native=%s\n' \
-    "$(stat -c %s "$RUN_DIR/classes.dex")" \
-    "$(stat -c %s "$RUN_DIR/native/liblocal-socket.so")" \
+    "$(stat -c %s "$RUN_DIR/classes.dex")" "$(stat -c %s "$RUN_DIR/native/liblocal-socket.so")" \
     "$(stat -c %s "$RUN_DIR/native/libam-socket-client.so")"
 printf 'native_source=%s\n' "$NATIVE_LIBRARY"
 printf 'native_sha256=%s\n' "$(sha256sum "$RUN_DIR/native/liblocal-socket.so" | cut -d ' ' -f 1)"
 printf 'client_native_sha256=%s\n' "$(sha256sum "$RUN_DIR/native/libam-socket-client.so" | cut -d ' ' -f 1)"
 printf 'dex_sha256=%s\n' "$(sha256sum "$RUN_DIR/classes.dex" | cut -d ' ' -f 1)"
 
-export HOME="$RUN_DIR/home"
+th_build_canary "$RUN_DIR" "$HERE/src/com/termux/probe/HarnessCanary.java" 26
+th_run_canary "$RUN_DIR" "$HARNESS_NAME" "$CANARY_CLASS" "$RUN_DIR/native"
+cat "$RUN_DIR/canary.receipt"
+
 set +e
-ANDROID_DATA="$RUN_DIR/android-data" ANDROID_ROOT=/system \
-    ANDROID_RUNTIME_ROOT=/apex/com.android.runtime \
-    TMPDIR="$RUN_DIR/tmp" HOME="$RUN_DIR/home" \
-    CLASSPATH="$RUN_DIR/classes.jar" \
-    LD_LIBRARY_PATH="$RUN_DIR/native:$PREFIX_DIR/lib" \
-    timeout 45s "$APP_PROCESS" /system/bin com.termux.probe.AmSocketArtProbe \
-    "$RUN_DIR/native/liblocal-socket.so" "$RUN_DIR/native/libam-socket-client.so" \
-    > "$RUN_DIR/app-process.log" 2>&1
-app_process_rc=$?
+th_run_app_process "$RUN_DIR" "$RUN_DIR/classes.jar" "$RUN_DIR/native" \
+    "$RUN_DIR/probe.receipt" "$RUN_DIR/app-process.log" 45 "$MAIN_CLASS" \
+    "$RUN_DIR/native/liblocal-socket.so" "$RUN_DIR/native/libam-socket-client.so"
+APP_PROCESS_RC=$?
 set -e
-while IFS= read -r line || [[ -n "$line" ]]; do printf '%s\n' "$line"; done < "$RUN_DIR/app-process.log"
-if (( app_process_rc != 0 )); then
-    printf 'FAIL | app_process64 | exit=%s; complete output=%s\n' "$app_process_rc" "$RUN_DIR/app-process.log"
-    exit 1
-fi
-if ! grep -qF 'AM_SOCKET_ART_BEHAVIOR_PASS' "$RUN_DIR/app-process.log"; then
-    fail "app_process64 exited 0 without the complete probe pass marker"
-fi
+if [[ -s "$RUN_DIR/probe.receipt" ]]; then cat "$RUN_DIR/probe.receipt"; fi
+if (( APP_PROCESS_RC != 0 )); then fail "app_process64 exit=$APP_PROCESS_RC; receipt=$RUN_DIR/probe.receipt"; fi
 for proof in \
     'PASS | complete am response |' \
     'PASS | early-close write failure |' \
     'PASS | next client after early close |' \
     'PASS | socket descriptors return to baseline |'; do
-    grep -qF "$proof" "$RUN_DIR/app-process.log" || fail "missing required witness: $proof"
+    grep -qF "$proof" "$RUN_DIR/probe.receipt" || fail "missing receipt witness: $proof"
 done
-cp "$RUN_DIR/app-process.log" "$RUN_DIR/proof-summary.txt"
+grep -qF 'AM_SOCKET_ART_BEHAVIOR_PASS' "$RUN_DIR/probe.receipt" || fail 'ART probe receipt omitted PASS marker'
+cp "$RUN_DIR/probe.receipt" "$RUN_DIR/proof-summary.txt"
+printf 'AM_SOCKET_ART_RUN_PASS\n' >> "$RUN_DIR/proof-summary.txt"
 printf 'AM_SOCKET_ART_RUN_PASS\n'
 exit 0

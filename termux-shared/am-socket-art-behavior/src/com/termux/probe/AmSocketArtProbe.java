@@ -41,6 +41,7 @@ public final class AmSocketArtProbe {
     private AmSocketArtProbe() {}
 
     public static void main(String[] args) {
+        HarnessReceipt.start("am-socket-art-behavior");
         int exit = 1;
         try {
             require(args.length == 2, "usage: AmSocketArtProbe <absolute-liblocal-socket.so> <absolute-libam-socket-client.so>");

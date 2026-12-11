@@ -13,6 +13,7 @@ public final class LocalSocketShutdownProbe {
     private LocalSocketShutdownProbe() {}
 
     public static void main(String[] args) {
+        HarnessReceipt.start("local-socket-behavior");
         if (args.length != 2) {
             System.out.println("PROBE_FAIL: expected <absolute-lib-path> <red|green>");
             System.exit(2);

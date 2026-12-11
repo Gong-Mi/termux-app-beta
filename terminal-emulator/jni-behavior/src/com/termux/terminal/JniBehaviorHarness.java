@@ -13,7 +13,7 @@ import java.nio.charset.StandardCharsets;
  * Device-side behavior probe for the Java<->native PTY boundary.
  *
  * Run under app_process against the real libtermux.so (see run.sh):
- *   CLASSPATH=classes.dex LD_LIBRARY_PATH=. /system/bin/app_process /system/bin com.termux.terminal.JniBehaviorHarness
+ *   CLASSPATH=runtime.jar LD_LIBRARY_PATH=. /system/bin/app_process /system/bin com.termux.terminal.JniBehaviorHarness
  *
  * Exercised behavior:
  *  - JNI.createSubprocess returns a live pty master and the child runs.
@@ -26,6 +26,7 @@ public final class JniBehaviorHarness {
     private static int failures;
 
     public static void main(String[] args) throws Exception {
+        HarnessReceipt.start("jni-behavior");
         int before = fdCount();
 
         for (int i = 0; i < 10; i++) {
