@@ -19,6 +19,8 @@ class Gates(unittest.TestCase):
                 'instructions_thread_count': 3,
                 'instructions_backend': 'direct',
                 'instructions_affinity_checks': 0, 'instructions_affinity_failures': 0,
+                'cpu_split_status': 'available', 'process_user_cpu_nanos': 1000,
+                'process_system_cpu_nanos': 234,
                 'page_faults_status': 'available', 'minor_page_faults': 2, 'major_page_faults': 0,
                 'vmhwm_status': 'available', 'vmhwm_kb': 5000, 'vmhwm_start_kb': 4800, 'vmhwm_reset': True,
                 'java_heap_status': 'available', 'java_heap_allocated_bytes': 4096, 'java_gc_count': 0,
@@ -79,7 +81,8 @@ class Gates(unittest.TestCase):
 
     def test_metrics_missing_or_inconsistent_are_rejected(self):
         for field in ('instructions_count', 'perf_event_paranoid', 'vmhwm_kb', 'minor_page_faults',
-                      'java_heap_allocated_bytes', 'java_gc_count'):
+                      'java_heap_allocated_bytes', 'java_gc_count', 'cpu_split_status',
+                      'process_user_cpu_nanos', 'process_system_cpu_nanos'):
             with self.subTest(field=field):
                 rec=self.bench(); rec['result'].pop(field)
                 with self.assertRaises(ValueError): self.check_bench(rec)
@@ -89,12 +92,22 @@ class Gates(unittest.TestCase):
             ('vmhwm_kb', 1),
             ('minor_page_faults', -1),
             ('java_gc_count', -1),
+            ('process_user_cpu_nanos', -1),
+            ('process_system_cpu_nanos', 10**9),
+            ('cpu_split_status', 'unknown'),
         ]
         for key,value in variants:
             with self.subTest(key=key):
                 rec=self.bench(); rec['result'][key]=value
                 with self.assertRaises(ValueError): self.check_bench(rec)
         rec=self.bench(); rec['perf_event_paranoid']=-2
+        with self.assertRaises(ValueError): self.check_bench(rec)
+
+    def test_formal_bench_requires_available_cpu_split(self):
+        rec=self.bench()
+        rec['result'].update({'cpu_split_status':'unavailable',
+                              'process_user_cpu_nanos':None,
+                              'process_system_cpu_nanos':None})
         with self.assertRaises(ValueError): self.check_bench(rec)
 
     def test_explicitly_unavailable_instructions_are_not_used_as_counts(self):

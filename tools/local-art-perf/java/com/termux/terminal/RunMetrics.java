@@ -43,6 +43,11 @@ final class RunMetrics {
         boolean heapStatsAvailable;
         String heapStatsError = "";
         long uid = -1;
+        long userCpuStartNanos = -1;
+        long systemCpuStartNanos = -1;
+        long userCpuNanos = -1;
+        long systemCpuNanos = -1;
+        boolean cpuSplitAvailable;
     }
 
     static Snapshot begin(long perfEventParanoid) {
@@ -50,6 +55,12 @@ final class RunMetrics {
         s.uid = ProcCpu.nativeAvailable() ? uidNative() : -1;
         s.perfEventParanoid = perfEventParanoid == UNAVAILABLE
             ? readLongFile("/proc/sys/kernel/perf_event_paranoid") : perfEventParanoid;
+        long[] cpuSplit = ProcCpu.nativeAvailable() ? ProcCpu.processCpuSplitNanos() : null;
+        if (cpuSplit != null) {
+            s.userCpuStartNanos = cpuSplit[0];
+            s.systemCpuStartNanos = cpuSplit[1];
+            s.cpuSplitAvailable = true;
+        }
         long[] usage = ProcCpu.nativeAvailable() ? resourceUsageNative() : null;
         if (usage != null && usage.length >= 3 && usage[0] >= 0 && usage[1] >= 0) {
             s.minorStart = usage[0];
@@ -120,6 +131,15 @@ final class RunMetrics {
                 s.heapStatsError = lastHeapError.length() == 0 ? "runtime_stat_counter_decreased" : lastHeapError;
             }
         }
+        if (s.cpuSplitAvailable) {
+            long[] split = ProcCpu.processCpuSplitNanos();
+            if (split != null && split[0] >= s.userCpuStartNanos && split[1] >= s.systemCpuStartNanos) {
+                s.userCpuNanos = split[0] - s.userCpuStartNanos;
+                s.systemCpuNanos = split[1] - s.systemCpuStartNanos;
+            } else {
+                s.cpuSplitAvailable = false;
+            }
+        }
     }
 
     static String appendJson(String json, Snapshot s) {
@@ -147,6 +167,9 @@ final class RunMetrics {
         number(b, "instructions_affinity_checks", s.instructionsAffinityChecks).append(',');
         number(b, "instructions_affinity_failures", s.instructionsAffinityFailures).append(',');
         string(b, "page_faults_status", s.pageFaultsAvailable ? "available" : "unavailable").append(',');
+        string(b, "cpu_split_status", s.cpuSplitAvailable ? "available" : "unavailable").append(',');
+        nullableNumber(b, "process_user_cpu_nanos", s.cpuSplitAvailable ? s.userCpuNanos : -1).append(',');
+        nullableNumber(b, "process_system_cpu_nanos", s.cpuSplitAvailable ? s.systemCpuNanos : -1).append(',');
         nullableNumber(b, "minor_page_faults", s.pageFaultsAvailable ? s.minorFaults : -1).append(',');
         nullableNumber(b, "major_page_faults", s.pageFaultsAvailable ? s.majorFaults : -1).append(',');
         string(b, "vmhwm_status", s.vmhwmAvailable ? "available" : "unavailable").append(',');

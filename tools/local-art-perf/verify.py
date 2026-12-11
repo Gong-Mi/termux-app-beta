@@ -16,6 +16,11 @@ SPEC = importlib.util.spec_from_file_location('local_art_perf_run', Path(__file_
 RUNNER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RUNNER)
 
+# The two A runs at the ends of an A B B A A A block must agree within this
+# gross-drift tolerance. It is a sentinel, not a precision claim: it sits above
+# the observed A-run repeatability and below the A/B effect size being studied.
+AA_DRIFT_TOLERANCE = 0.03
+
 
 def interval(values, seed=26031, count=10000):
     rng = random.Random(seed)
@@ -172,30 +177,48 @@ def verify(entries, check_files=True, artifact_root=None):
                 raise ValueError('referenced measured input missing or changed: ' + str(path))
     ratios, placebo, a_cpu, b_cpu, paired = [], [], [], [], []
     instruction_ratios, a_instructions, b_instructions = [], [], []
+    user_ratios, system_ratios, a_user, b_user, a_system, b_system = [], [], [], [], [], []
     for block, declared in enumerate(blocks):
         rs = raw[block*6:block*6+6]
         cpu = [r['process_cpu_nanos'] for r in rs]
         wall = [r['wall_nanos'] for r in rs]
+        user = [r['process_user_cpu_nanos'] for r in rs]
+        system = [r['process_system_cpu_nanos'] for r in rs]
         instruction_counts = [r['instructions_count'] for r in rs]
         instruction_statuses = [r['instructions_status'] for r in rs]
+        aa_drift = cpu[5]/cpu[0]
+        aa_adjacent = cpu[5]/cpu[4]
         if (declared.get('cpu_nanos') != cpu or declared.get('wall_nanos') != wall or
+                declared.get('aa_drift_cpu_ratio') != aa_drift or
+                declared.get('aa_adjacent_cpu_ratio') != aa_adjacent or
                 declared.get('instructions_count') != instruction_counts or
                 declared.get('instructions_status') != instruction_statuses or
                 declared.get('transcript_sha_equal') is not True):
             raise ValueError('block summary contradicts individual raw runs')
+        if abs(aa_drift - 1.0) > AA_DRIFT_TOLERANCE:
+            raise ValueError('AA drift sentinel exceeded in block %d: %.4f outside %.4f'
+                             % (block, aa_drift, AA_DRIFT_TOLERANCE))
         ratio = (cpu[1]+cpu[2])/(cpu[0]+cpu[3])
-        aa = cpu[5]/cpu[4]
+        user_ratio = (user[1]+user[2])/(user[0]+user[3])
+        system_ratio = (system[1]+system[2])/(system[0]+system[3])
         iratio = None
         if all(x == 'available' for x in instruction_statuses):
             iratio = (instruction_counts[1]+instruction_counts[2])/(instruction_counts[0]+instruction_counts[3])
             instruction_ratios.append(iratio)
             a_instructions += [instruction_counts[0], instruction_counts[3]]
             b_instructions += [instruction_counts[1], instruction_counts[2]]
-        ratios.append(ratio); placebo.append(aa)
+        ratios.append(ratio); placebo.append(aa_drift)
+        user_ratios.append(user_ratio); system_ratios.append(system_ratio)
         a_cpu += [cpu[0], cpu[3]]; b_cpu += [cpu[1], cpu[2]]
+        a_user += [user[0], user[3]]; b_user += [user[1], user[2]]
+        a_system += [system[0], system[3]]; b_system += [system[1], system[2]]
         paired.append({'block':block, 'worker_to_direct_cpu_ratio':ratio,
-                       'worker_to_direct_instruction_ratio':iratio, 'AA_cpu_ratio':aa,
-                       'cpu_nanos':cpu, 'instructions_count':instruction_counts,
+                       'worker_to_direct_user_cpu_ratio':user_ratio,
+                       'worker_to_direct_system_cpu_ratio':system_ratio,
+                       'worker_to_direct_instruction_ratio':iratio,
+                       'AA_cpu_ratio':aa_drift, 'AA_adjacent_cpu_ratio':aa_adjacent,
+                       'cpu_nanos':cpu, 'user_cpu_nanos':user, 'system_cpu_nanos':system,
+                       'instructions_count':instruction_counts,
                        'instructions_status':instruction_statuses, 'wall_nanos':wall})
 
     unavailable_metrics = []
@@ -227,14 +250,14 @@ def verify(entries, check_files=True, artifact_root=None):
     instruction_ci = interval(instruction_ratios) if instruction_complete and len(instruction_ratios) >= 3 else None
     cpu_ratio_median = statistics.median(ratios)
     cpu_ci = interval(ratios)
-    if instruction_ci is not None:
-        ratios_consistent = max(instruction_ci[0], cpu_ci[0]) <= min(instruction_ci[1], cpu_ci[1])
-        consistency = '95% bootstrap intervals overlap' if ratios_consistent else '95% bootstrap intervals do not overlap'
-        ratio_difference_pct = 100.0 * (instruction_ratio_median - cpu_ratio_median) / cpu_ratio_median
-    else:
-        ratios_consistent = None
-        consistency = 'not comparable: instruction ratio unavailable or fewer than 3 complete blocks'
-        ratio_difference_pct = None
+    user_cpu_ratio_median = statistics.median(user_ratios)
+    user_cpu_ci = interval(user_ratios)
+    system_cpu_ratio_median = statistics.median(system_ratios)
+    system_cpu_ci = interval(system_ratios)
+    # Instruction counters are user-only, so the like-for-like comparison is
+    # against user CPU time, not the user+system total.
+    user_ratio_difference_pct = (100.0 * (instruction_ratio_median - user_cpu_ratio_median) / user_cpu_ratio_median
+                                 if instruction_complete else None)
     if not instruction_complete:
         unavailable_metrics.append('worker/direct instruction ratio')
 
@@ -250,20 +273,29 @@ def verify(entries, check_files=True, artifact_root=None):
         'comparison':'current direct parser vs current worker pipeline, NOT an optimization speedup',
         'direct_cpu_ms_median_ABBA':statistics.median(a_cpu)/1e6,
         'worker_cpu_ms_median_ABBA':statistics.median(b_cpu)/1e6,
+        'direct_user_cpu_ms_median_ABBA':statistics.median(a_user)/1e6,
+        'worker_user_cpu_ms_median_ABBA':statistics.median(b_user)/1e6,
+        'direct_system_cpu_ms_median_ABBA':statistics.median(a_system)/1e6,
+        'worker_system_cpu_ms_median_ABBA':statistics.median(b_system)/1e6,
         'direct_MB_per_cpu_second_median_ABBA':statistics.median(header['workload_bytes']*1e3/x for x in a_cpu),
         'worker_MB_per_cpu_second_median_ABBA':statistics.median(header['workload_bytes']*1e3/x for x in b_cpu),
         'worker_to_direct_cpu_ratio_median':cpu_ratio_median,
         'worker_to_direct_cpu_ratio_bootstrap_ci95':cpu_ci,
+        'worker_to_direct_user_cpu_ratio_median':user_cpu_ratio_median,
+        'worker_to_direct_user_cpu_ratio_bootstrap_ci95':user_cpu_ci,
+        'worker_to_direct_system_cpu_ratio_median':system_cpu_ratio_median,
+        'worker_to_direct_system_cpu_ratio_bootstrap_ci95':system_cpu_ci,
         'worker_to_direct_instruction_ratio_median':instruction_ratio_median,
         'worker_to_direct_instruction_ratio_bootstrap_ci95':instruction_ci,
-        'instruction_cpu_ratio_difference_pct':ratio_difference_pct,
-        'instruction_cpu_ratio_consistent_by_ci_overlap':ratios_consistent,
-        'instruction_cpu_ratio_consistency':consistency,
+        'instruction_user_cpu_ratio_difference_pct':user_ratio_difference_pct,
         'instruction_conclusion':('available' if instruction_complete else
                                   'unavailable; no instruction ratio conclusion'),
         'per_layer_metrics':layer_metrics,
         'unavailable_metrics':sorted(set(unavailable_metrics)),
-        'AA_cpu_ratio_median':statistics.median(placebo), 'AA_cpu_ratio_bootstrap_ci95':interval(placebo),
+        'AA_drift_cpu_ratio_median':statistics.median(placebo),
+        'AA_drift_cpu_ratio_bootstrap_ci95':interval(placebo),
+        'AA_drift_cpu_ratio_tolerance':AA_DRIFT_TOLERANCE,
+        'AA_adjacent_cpu_ratio_median':statistics.median([p['AA_adjacent_cpu_ratio'] for p in paired]),
         'paired_blocks':paired,
         'final_transcript_sha256':raw[0]['transcript_sha256'],
         'worker_append_commands':[x['append_commands'] for x in raw if x['layer']=='B'],
@@ -274,7 +306,9 @@ def verify(entries, check_files=True, artifact_root=None):
         'limits':['bare ART with JIT disabled; not installed beta ART/AOT identity',
                   'A: 4KiB append calls; B: production 64KiB queue/32KiB batch/64KiB receive',
                   'B timing includes producer/consumer/GC and bounded stop/join, not only parser',
-                  'four independent ABBA blocks when default parent batch is used; CI remains sample-limited',
+                  'four sequential ABBA blocks when default parent batch is used; CI remains sample-limited',
+                  'AA drift sentinel compares the first and last A run of each block and rejects beyond +/-3%',
+                  'CPU is split into getrusage user/system time; instruction counters are user-only, so compare instructions with user CPU, not the user+system total',
                   'cache timings are single-pass wall values; only row identity/copy counts are deterministic',
                   ('direct user-only perf_event_open counters summed over /proc/self/task threads present at interval start; later-created threads are not included'
                    if backend != 'root-supervisor' else
@@ -308,6 +342,18 @@ def self_test(entries, artifact_root=None):
     cases['missing_gc_metric']=corrupt
     corrupt = copy.deepcopy(entries); next(x for x in corrupt if x.get('kind')=='bench')['run']['perf_event_paranoid']+=1
     cases['paranoid_envelope_mismatch']=corrupt
+    corrupt = copy.deepcopy(entries); next(x for x in corrupt if x.get('kind')=='bench')['run']['result'].pop('process_user_cpu_nanos')
+    cases['missing_cpu_split']=corrupt
+    corrupt = copy.deepcopy(entries)
+    benches = [x for x in corrupt if x.get('kind') == 'bench']
+    last = benches[5]['run']['result']
+    for key in ('process_cpu_nanos', 'process_user_cpu_nanos', 'process_system_cpu_nanos'):
+        last[key] = int(last[key] * 1.05)
+    block = next(x for x in corrupt if x.get('kind') == 'meta')['blocks'][0]
+    block['cpu_nanos'][5] = last['process_cpu_nanos']
+    block['aa_drift_cpu_ratio'] = block['cpu_nanos'][5] / block['cpu_nanos'][0]
+    block['aa_adjacent_cpu_ratio'] = block['cpu_nanos'][5] / block['cpu_nanos'][4]
+    cases['false_aa_drift'] = corrupt
     for name, value in cases.items():
         try:
             verify(value, check_files=False, artifact_root=artifact_root)

@@ -569,7 +569,8 @@ def validate_measurement_metrics(rec, result):
         "uid", "perf_event_paranoid", "instructions_status", "instructions_count",
         "instructions_open_errno", "instructions_read_errno", "instructions_thread_count",
         "instructions_backend", "instructions_affinity_checks", "instructions_affinity_failures",
-        "page_faults_status", "minor_page_faults", "major_page_faults",
+        "page_faults_status", "cpu_split_status", "process_user_cpu_nanos", "process_system_cpu_nanos",
+        "minor_page_faults", "major_page_faults",
         "vmhwm_status", "vmhwm_kb", "vmhwm_start_kb", "vmhwm_reset",
         "java_heap_status", "java_heap_allocated_bytes", "java_gc_count", "java_heap_error",
     )
@@ -585,6 +586,26 @@ def validate_measurement_metrics(rec, result):
         raise ValueError("run envelope is missing uid or perf_event_paranoid")
     if rec["uid"] != result["uid"] or rec["perf_event_paranoid"] != paranoid:
         raise ValueError("run envelope uid/perf_event_paranoid contradicts result")
+
+    split_status = result["cpu_split_status"]
+    if split_status == "unavailable":
+        if result["process_user_cpu_nanos"] is not None or result["process_system_cpu_nanos"] is not None:
+            raise ValueError("unavailable CPU split must be null")
+        user_cpu = system_cpu = None
+    elif split_status == "available":
+        user_cpu = result["process_user_cpu_nanos"]
+        system_cpu = result["process_system_cpu_nanos"]
+        if not _integer(user_cpu) or user_cpu < 0 or not _integer(system_cpu) or system_cpu < 0:
+            raise ValueError("available CPU split fields are invalid")
+        total_cpu = result.get("process_cpu_nanos")
+        if total_cpu is not None:
+            if not _integer(total_cpu) or total_cpu <= 0:
+                raise ValueError("CPU split exists without a positive process CPU total")
+            split_slack = max(10_000_000, int(total_cpu * 0.02))
+            if abs((user_cpu + system_cpu) - total_cpu) > split_slack:
+                raise ValueError("CPU split does not add up to the process CPU clock")
+    else:
+        raise ValueError("unknown cpu_split_status")
 
     status = result["instructions_status"]
     if status == "available":
@@ -662,6 +683,8 @@ def validate_measurement_metrics(rec, result):
 def validate_bench(rec, layer, args, expected_sha):
     r = _runtime_result(rec)
     validate_measurement_metrics(rec, r)
+    if r.get("cpu_split_status") != "available":
+        raise ValueError("formal bench requires a user/system CPU split")
     if r.get("layer") != layer or r.get("workload_sha256") != expected_sha or r.get("workload_bytes") != args.workload_bytes:
         raise ValueError("wrong layer or workload identity")
     for key in ("process_cpu_nanos", "wall_nanos"):
@@ -979,6 +1002,8 @@ def main():
         res = run_block(args, build_dir, jsonl, meta, seq, work, warm)
         block_rec = {"block": block, "sequence": seq,
                      "cpu_nanos": [r["process_cpu_nanos"] for r in res],
+                     "aa_drift_cpu_ratio": res[5]["process_cpu_nanos"] / res[0]["process_cpu_nanos"],
+                     "aa_adjacent_cpu_ratio": res[5]["process_cpu_nanos"] / res[4]["process_cpu_nanos"],
                      "instructions_count": [r["instructions_count"] for r in res],
                      "instructions_status": [r["instructions_status"] for r in res],
                      "wall_nanos": [r["wall_nanos"] for r in res],

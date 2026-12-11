@@ -12,6 +12,10 @@ import java.io.InputStream;
  * {@code /proc/self/stat}, which is quantized to the kernel USER_HZ tick (assumed
  * 100 Hz on Android; labelled as assumed in every emitted record).</p>
  *
+ * <p>The JNI helper also reports {@code getrusage(RUSAGE_SELF)} user and system
+ * time separately. The total clock is user+system; instruction counters are
+ * user-only, so the split is what makes the two comparable.</p>
+ *
  * <p>This measures the whole process (all harness threads: producer, parser
  * worker, consumer). It is not per-thread CPU.</p>
  */
@@ -27,6 +31,7 @@ public final class ProcCpu {
     }
 
     private static native long processCpuNanosNative();
+    private static native long[] processCpuSplitNative();
 
     /** Load the locally built helper (absolute path). Never loads any other library. */
     public static void loadNative(String absolutePath) {
@@ -60,6 +65,19 @@ public final class ProcCpu {
         long ticks = procStatTicks();
         if (ticks < 0) return -1L;
         return ticks * (1_000_000_000L / FALLBACK_ASSUMED_TICK_HZ);
+    }
+
+    /**
+     * User and system CPU nanoseconds for the whole process, or null when the
+     * JNI helper is unavailable. The two values come from one getrusage call,
+     * so their sum is directly comparable with {@link #processCpuNanos()}.
+     */
+    public static long[] processCpuSplitNanos() {
+        if (!sNativeLoaded) return null;
+        long[] values = processCpuSplitNative();
+        if (values == null || values.length < 3 || values[2] != 0) return null;
+        if (values[0] < 0 || values[1] < 0) return null;
+        return new long[]{values[0], values[1]};
     }
 
     /** Raw utime+stime ticks from /proc/self/stat, or -1. */

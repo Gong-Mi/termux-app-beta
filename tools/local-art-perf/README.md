@@ -17,7 +17,7 @@
 
 校准在 A/B/C 功能校验之外，独立启动 7 个 ART 进程；每次运行同一百万次已知循环，比较 instructions 与进程 CPU 时间离散度（CV 和 range/median）。JSONL 保存每个校准回执及汇总。正式测量默认四个 ABBA+AA block、24 个 A/B 进程加一个 C 进程。
 
-verify 核对完整 ABBA+AA 顺序、具名 ART canary、JAR classpath、逐 run 独占 `ANDROID_DATA`/`dalvik-cache`/`TMPDIR`/`java.io.tmpdir`、uid/perf_event_paranoid、结果回执文件、源码/负载身份、退出码、消费帧、缓存清单和 transcript。它校验指令数与内存字段的状态和值；不可用时只标 unavailable，不计算相应结论或比值。
+verify 核对完整 ABBA+AA 顺序、具名 ART canary、JAR classpath、逐 run 独占 `ANDROID_DATA`/`dalvik-cache`/`TMPDIR`/`java.io.tmpdir`、uid/perf_event_paranoid、结果回执文件、源码/负载身份、退出码、消费帧、缓存清单和 transcript。它校验指令数、user/system CPU 分项与内存字段的状态和值；不可用时只标 unavailable，不计算相应结论或比值。AA 安慰剂取每个 block 首尾两次 A 的比值（不是相邻两次 A），超过 ±3% 即判该收据无效；相邻 A 的比值只作诊断输出。
 `--self-test` 在真实收据副本上验证缺 run、失败 ART、假 cache green、错误 block 汇总、消费内容改变，以及缺失/自相矛盾的指令、GC 与 perf 权限回执均被拒绝。`test_protocol.py` 合成协议只验证门，不冒充 ART。
 
 ## 三个不同的层
@@ -39,7 +39,7 @@ C：同一个真实 TerminalBuffer 上比较 fresh-copy 与 previous+dirtyBits �
 
 ## CPU 与运行时边界
 
-主 CPU 指标仍由独立 JNI helper 读取 `CLOCK_PROCESS_CPUTIME_ID`，涵盖进程全部线程；正式门拒绝缺失/非正 CPU 或非该 JNI 时钟的记录。每个 ART 进程先由 Java `System.load(<libartcpuclock.so>)` 显式加载 JNI 桥；加载失败会抛出具名 `JNI_HELPER_LOAD_FAILED`，不再回落到 `/proc` 时钟。生产 metrics 的 `*_nanos_wall` 仍是 `System.nanoTime()` 墙钟值。
+主 CPU 指标仍由独立 JNI helper 读取 `CLOCK_PROCESS_CPUTIME_ID`，涵盖进程全部线程；正式门拒绝缺失/非正 CPU 或非该 JNI 时钟的记录。同一个 helper 另用 `getrusage(RUSAGE_SELF)` 读 user/system 分项；总时钟是二者之和，正式 bench 缺分项或分项与总时钟对不上（容差 2% 或 10 ms）即拒收。指令计数器只含用户态，所以指令比只与用户态 CPU 比；system 时间单列，不再用总 CPU 与指令直接对读。每个 ART 进程先由 Java `System.load(<libartcpuclock.so>)` 显式加载 JNI 桥；加载失败会抛出具名 `JNI_HELPER_LOAD_FAILED`，不再回落到 `/proc` 时钟。生产 metrics 的 `*_nanos_wall` 仍是 `System.nanoTime()` 墙钟值。
 
 受测 DEX 包在 ZIP/JAR 容器 `classes.jar` 中，不把裸 `classes.dex` 作为 classpath。启动测量前，脚本以同一 DALVIKVM argv/bootclasspath/隔离配置启动独立 canary JAR；只有 `TERMUX_ART_CANARY_MAIN_OK` 写入 canary 回执文件才继续，否则报 `ART_STARTUP_FAILURE`。被测程序把 JSON 写入逐次 receipt 文件，Python 从文件读回构成 JSONL；测量不依赖 ART stdout，标准输出可被吞掉。每个 canary/A/B/C/self-check 进程各有唯一 `ANDROID_DATA`、其下 `dalvik-cache`、`TMPDIR` 和相同的 `java.io.tmpdir`，子环境剔除外层 `LD_PRELOAD`/`LD_LIBRARY_PATH`。
 

@@ -117,6 +117,22 @@ Java_com_termux_terminal_ProcCpu_processCpuNanosNative(JNIEnv *env, jclass clazz
 }
 
 JNIEXPORT jlongArray JNICALL
+Java_com_termux_terminal_ProcCpu_processCpuSplitNative(JNIEnv *env, jclass clazz) {
+    (void) clazz;
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage) != 0) {
+        jlong values[3] = {-1, -1, errno};
+        return make_longs(env, values, 3);
+    }
+    jlong user = (jlong) usage.ru_utime.tv_sec * 1000000000LL
+               + (jlong) usage.ru_utime.tv_usec * 1000LL;
+    jlong system = (jlong) usage.ru_stime.tv_sec * 1000000000LL
+                 + (jlong) usage.ru_stime.tv_usec * 1000LL;
+    jlong values[3] = {user, system, 0};
+    return make_longs(env, values, 3);
+}
+
+JNIEXPORT jlongArray JNICALL
 Java_com_termux_terminal_RunMetrics_beginInstructionsNative(JNIEnv *env, jclass clazz) {
     (void) clazz;
     int request_fd = -1, response_fd = -1;

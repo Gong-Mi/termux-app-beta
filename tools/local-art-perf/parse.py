@@ -104,6 +104,9 @@ def main():
             "run_index": b["run"].get("run_index"),
             "layer": r.get("layer"),
             "cpu_ns": r.get("process_cpu_nanos"),
+            "user_cpu_ns": r.get("process_user_cpu_nanos"),
+            "system_cpu_ns": r.get("process_system_cpu_nanos"),
+            "cpu_split_status": r.get("cpu_split_status"),
             "wall_ns": r.get("wall_nanos"),
             "cpu_util": r.get("cpu_utilization"),
             "mbps_cpu": (r.get("bytes_per_cpu_second") or 0) / 1e6,
@@ -160,6 +163,8 @@ def main():
         mbps = [r["mbps_cpu"] for r in group]
         util = [r["cpu_util"] for r in group if r["cpu_util"] is not None]
         metric_specs = {
+            "process_user_cpu_nanos": ("cpu_split_status", "available"),
+            "process_system_cpu_nanos": ("cpu_split_status", "available"),
             "instructions_count": ("instructions_status", "available"),
             "vmhwm_kb": ("vmhwm_status", "available"),
             "minor_page_faults": ("page_faults_status", "available"),
