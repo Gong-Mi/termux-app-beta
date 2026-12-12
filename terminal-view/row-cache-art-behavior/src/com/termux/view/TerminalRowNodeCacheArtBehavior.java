@@ -162,6 +162,32 @@ public final class TerminalRowNodeCacheArtBehavior {
         assertFull("jump reset baseline", renderer, current, result);
         previous = current;
 
+        // Selection is a view projection: it must split/re-record only its rows,
+        // and must survive a viewport shift without invalidating untouched rows.
+        current = capture(emulator, previous.screen, 1, 1, 5, 2);
+        result = render(renderer, current, INITIAL_CANVAS_WIDTH);
+        assertPartial("selection baseline", renderer, previous, current, result, new int[]{1, 2});
+        printPass("selection baseline", result, "selection rows 1..2 recorded");
+        previous = current;
+
+        current = captureAt(emulator, -1, previous.screen, 1, 1, 5, 2);
+        result = render(renderer, current, INITIAL_CANVAS_WIDTH);
+        assertScroll("selection scroll back one row", renderer, previous, current, result, 1);
+        printPass("selection scroll back one row", result, "new top row recorded; selected rows reused");
+        previous = current;
+
+        current = captureAt(emulator, -1, previous.screen, -1, -1, -1, -1);
+        result = render(renderer, current, INITIAL_CANVAS_WIDTH);
+        assertPartial("selection cleared", renderer, previous, current, result, new int[]{1, 2});
+        printPass("selection cleared", result, "only previously selected rows recorded");
+        previous = current;
+
+        current = capture(emulator, previous.screen, -1, -1, -1, -1);
+        result = render(renderer, current, INITIAL_CANVAS_WIDTH);
+        assertScroll("selection reset to live viewport", renderer, previous, current, result, 1);
+        printPass("selection reset to live viewport", result, "new bottom row recorded; live viewport restored");
+        previous = current;
+
         // Change only screen row 1 through the real emulator parser. Snapshot capture
         // receives the dirty journal and reuses the other immutable TerminalRenderRows.
         append(emulator, "\033[2;1HZ");

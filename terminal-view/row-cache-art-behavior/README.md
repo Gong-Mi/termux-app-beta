@@ -8,6 +8,7 @@ This probe checks `TerminalRowNodeCache` invalidation and reuse on Android ART. 
 - A viewport scroll shifts the per-index row cache, so only the newly exposed row is recorded while the other visible rows replay their display lists; multi-row scroll and a non-contiguous jump (full cache clear) are covered too.
 - Shrinking the visible row count clears retained row and RenderNode entries beyond the new count.
 - A changed row identity and cursor/selection projections record only affected rows.
+- Selection projection survives a viewport shift, records only its rows when created or cleared, and does not invalidate unselected rows.
 - Row count, canvas width, columns, reverse video, cursor style, palette, and cursor-color changes force a full visible-row recording.
 - Reflected cache state and `RenderNode.hasDisplayList()` agree with the actual render results.
 - The system-font map is initialized before the renderer; `TerminalRenderer` character width and line height must both be positive and are recorded in the ART receipt.
