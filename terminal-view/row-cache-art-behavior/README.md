@@ -10,8 +10,11 @@ This probe checks `TerminalRowNodeCache` invalidation and reuse on Android ART. 
 - Row count, canvas width, columns, reverse video, cursor style, palette, and cursor-color changes force a full visible-row recording.
 - Reflected cache state and `RenderNode.hasDisplayList()` agree with the actual render results.
 - The system-font map is initialized before the renderer; `TerminalRenderer` character width and line height must both be positive and are recorded in the ART receipt.
+- Each render scenario emits a `RENDER_TIMING` receipt line with `render_ms`, `visitedRows`, `skippedRows`, and `displayLists`.
 
 Frames come from real `TerminalEmulator`/`TerminalBuffer` state and `TerminalModelFrame` snapshots. Rendering uses the `RecordingCanvas` returned by a real `RenderNode.beginRecording()`.
+
+`render_ms` is elapsed `System.nanoTime()` time around the synchronous `TerminalRenderer.render()` call while recording to the `RecordingCanvas`. This is CPU-side RenderNode display-list recording time; the timer stops before `RenderNode.endRecording()` and cache/evidence inspection. It is not a thread-CPU counter.
 
 ## Run
 
@@ -45,4 +48,4 @@ The runner judges the file receipts, not app_process stdout. Each child uses a p
 
 ## Boundaries
 
-This validates cache decisions and Android display-list recording. It does not compare pixels, submit a `HardwareRenderer` frame, measure GPU performance, or prove presentation to a window. It is not a launched Activity/`TerminalView` and does not cover Window, ViewRoot, Choreographer, focus, IME, or lifecycle behavior.
+This validates cache decisions and Android display-list recording. It does not compare pixels, submit a `HardwareRenderer` frame, measure GPU performance, or prove presentation to a window. The per-scenario `render_ms` is not GPU/HWUI submission time, presentation time, FPS, or jank. It is not a launched Activity/`TerminalView` and does not cover Window, ViewRoot, Choreographer, focus, IME, or lifecycle behavior.

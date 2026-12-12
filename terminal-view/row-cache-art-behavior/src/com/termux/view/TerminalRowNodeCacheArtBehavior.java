@@ -25,6 +25,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 
 /** Runs TerminalRenderer and its package-private RenderNode cache in Android ART. */
 public final class TerminalRowNodeCacheArtBehavior {
@@ -118,6 +119,7 @@ public final class TerminalRowNodeCacheArtBehavior {
         current = capture(emulator, previous.screen, -1, -1, -1, -1);
         result = render(renderer, current, INITIAL_CANVAS_WIDTH);
         assertFull("scroll baseline", renderer, current, result);
+        printRenderTiming("scroll baseline", result);
         previous = current;
 
         current = captureAt(emulator, -1, previous.screen, -1, -1, -1, -1);
@@ -277,6 +279,7 @@ public final class TerminalRowNodeCacheArtBehavior {
         TerminalRenderFrame first = capture(emulator, null, -1, -1, -1, -1);
         RenderResult firstResult = render(renderer, first, INITIAL_CANVAS_WIDTH);
         assertFull("negative-control setup", renderer, first, firstResult);
+        printRenderTiming("negative-control setup", firstResult);
 
         // Deliberately wrong arm: the palette is byte-for-byte unchanged, but run
         // the same assertion used for a real palette mutation.
@@ -284,6 +287,7 @@ public final class TerminalRowNodeCacheArtBehavior {
         require(Arrays.equals(first.copyPalette(), unchanged.copyPalette()),
             "negative control must use an unchanged palette");
         RenderResult unchangedResult = render(renderer, unchanged, INITIAL_CANVAS_WIDTH);
+        printRenderTiming("negative-control unchanged palette", unchangedResult);
         try {
             assertFull("palette change must force full re-record", renderer, unchanged, unchangedResult);
         } catch (AssertionError expectedFailure) {
@@ -357,14 +361,17 @@ public final class TerminalRowNodeCacheArtBehavior {
         require(recordingCanvas.isHardwareAccelerated(), "RenderNode RecordingCanvas is not hardware accelerated");
         require(recordingCanvas.getWidth() == width,
             "RecordingCanvas width=" + recordingCanvas.getWidth() + " expected=" + width);
+        long renderStartNanos = System.nanoTime();
+        long renderNanos;
         try {
             renderer.render(frame, recordingCanvas);
         } finally {
+            renderNanos = System.nanoTime() - renderStartNanos;
             outer.endRecording();
         }
         require(outer.hasDisplayList(), "outer RenderNode has no recorded display list");
         TerminalRenderStepMetrics.Snapshot metrics = renderer.getAndResetRenderStepDelta();
-        return new RenderResult(outer, metrics, countDisplayLists(renderer, frame));
+        return new RenderResult(outer, metrics, renderNanos, countDisplayLists(renderer, frame));
     }
 
     private static void assertFull(String name, TerminalRenderer renderer,
@@ -505,7 +512,16 @@ public final class TerminalRowNodeCacheArtBehavior {
         System.out.println("PASS | renderer font metrics | char_width=" + width + " line_height=" + lineHeight);
     }
 
+    private static void printRenderTiming(String scenario, RenderResult result) {
+        System.out.printf(Locale.US,
+            "RENDER_TIMING | scenario=%s | render_ms=%.3f | visitedRows=%d | skippedRows=%d | displayLists=%d%n",
+            scenario.replace(' ', '_'), result.renderNanos / 1_000_000.0,
+            result.metrics.visitedRows, result.metrics.skippedRows, result.displayLists);
+        System.out.flush();
+    }
+
     private static void printPass(String name, RenderResult result, String witness) {
+        printRenderTiming(name, result);
         System.out.println("PASS | " + name + " | visitedRows=" + result.metrics.visitedRows
             + " skippedRows=" + result.metrics.skippedRows
             + " displayLists=" + result.displayLists + " | " + witness);
@@ -531,11 +547,14 @@ public final class TerminalRowNodeCacheArtBehavior {
     private static final class RenderResult {
         final RenderNode outer;
         final TerminalRenderStepMetrics.Snapshot metrics;
+        final long renderNanos;
         final int displayLists;
 
-        RenderResult(RenderNode outer, TerminalRenderStepMetrics.Snapshot metrics, int displayLists) {
+        RenderResult(RenderNode outer, TerminalRenderStepMetrics.Snapshot metrics,
+                     long renderNanos, int displayLists) {
             this.outer = outer;
             this.metrics = metrics;
+            this.renderNanos = renderNanos;
             this.displayLists = displayLists;
         }
     }
