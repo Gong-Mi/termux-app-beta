@@ -5,7 +5,17 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import com.termux.app.terminal.TermuxTerminalViewClient;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.os.Looper;
 import com.termux.terminal.TerminalEmulator;
+import com.termux.terminal.TerminalFrameSink;
+import com.termux.terminal.TerminalParserWorker;
+import com.termux.view.TerminalViewClient;
+import org.robolectric.Shadows;
+import org.robolectric.annotation.LooperMode;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.TimeUnit;
 import com.termux.terminal.TerminalSession;
 import com.termux.terminal.TerminalSessionClient;
 import com.termux.view.TerminalView;
@@ -96,6 +106,8 @@ public class TermuxActivitySessionReattachTest {
         String key = (String) constantsType.getField("KEY_DISABLE_TERMINAL_SESSION_CHANGE_TOAST").get(null);
         Map<String, Object> values = new HashMap<>();
         values.put(key, true);
+        values.put((String) constantsType.getField("KEY_TERMINAL_CURSOR_STYLE").get(null),
+            constantsType.getField("DEFAULT_IVALUE_TERMINAL_CURSOR_STYLE").get(null));
         setField(sharedProperties, "mMap", values);
         setField(sharedProperties, "mLock", new Object());
         setField(properties, "mSharedProperties", sharedProperties);
@@ -114,6 +126,94 @@ public class TermuxActivitySessionReattachTest {
             session, columns, rows, cellWidth, cellHeight, 100, client);
         setField(session, "mEmulator", emulator);
         return session;
+    }
+
+    private static void awaitAndDraw(TerminalView view, int[] notifications, int after, Canvas canvas)
+            throws Exception {
+        long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (notifications[0] == after && System.nanoTime() < limit) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            if (notifications[0] == after) Thread.sleep(2);
+        }
+        assertTrue("missing Activity client notification", notifications[0] > after);
+        Method draw = TerminalView.class.getDeclaredMethod("onDraw", Canvas.class);
+        draw.setAccessible(true);
+        draw.invoke(view, canvas);
+        assertTrue(view.getCurrentRenderFrame() != null);
+    }
+
+    /** Observe only after the real Activity client runs: the visible/current checks and
+     * Activity.runOnUiThread dispatch must lead all the way back into the View. */
+    @Test @LooperMode(LooperMode.Mode.PAUSED)
+    public void historyDragSurvivesVisibleActivityCallbackAndDraw() throws Exception {
+        TermuxActivity activity = Robolectric.buildActivity(TermuxActivity.class).get();
+        TerminalView view = new TerminalView(activity, null);
+        activity.mTerminalView = view;
+        setField(activity, "mIsVisible", true);
+        setField(activity, "mProperties", noToastsProperties());
+        view.setTerminalViewClient((TerminalViewClient) Proxy.newProxyInstance(
+            TerminalViewClient.class.getClassLoader(), new Class<?>[]{TerminalViewClient.class},
+            (p, m, a) -> m.getReturnType() == boolean.class ? false : null));
+        view.setTextSize(18);
+        setField(view.mRenderer, "mFontWidth", 8f);
+        setField(view.mRenderer, "mFontLineSpacing", 16);
+        setField(view.mRenderer, "mFontLineSpacingAndAscent", 4);
+        view.layout(0, 0, 320, 132);
+        TerminalSession session = initializedSession(40, 8, 8, 16);
+        TerminalEmulator emulator = (TerminalEmulator) getField(session, "mEmulator");
+        byte[] data = "A\r\nB\r\nC\r\nD\r\nE\r\nF\r\nG\r\nH\r\nI\r\nJ\r\nK\r\nL".getBytes(StandardCharsets.UTF_8);
+        emulator.append(data, data.length);
+        TerminalSessionClient client = (TerminalSessionClient) Class.forName(
+            "com.termux.app.terminal.TermuxTerminalSessionActivityClient")
+            .getConstructor(TermuxActivity.class).newInstance(activity);
+        int[] notifications = {0};
+        session.updateTerminalSessionClient((TerminalSessionClient) Proxy.newProxyInstance(
+            TerminalSessionClient.class.getClassLoader(), new Class<?>[]{TerminalSessionClient.class},
+            (p, m, a) -> {
+                Object result = m.invoke(client, a);
+                if (m.getName().equals("onTextChanged")) {
+                    assertSame(Looper.getMainLooper(), Looper.myLooper());
+                    notifications[0]++;
+                }
+                return result;
+            }));
+        Object input = getField(session, "mProcessToTerminalIOQueue");
+        TerminalParserWorker worker = TerminalParserWorker.class.getConstructor(TerminalEmulator.class,
+            input.getClass(), TerminalFrameSink.class, TerminalSessionClient.class,
+            TerminalSession.class, int.class, int.class).newInstance(emulator, input, null,
+                getField(session, "mEmulatorClient"), session, 4096, 4096);
+        setField(session, "mParserWorker", worker);
+        Canvas canvas = new Canvas(Bitmap.createBitmap(320, 132, Bitmap.Config.ARGB_8888));
+        view.attachSession(session);
+        assertSame(session, activity.getCurrentSession());
+        worker.start();
+        try {
+            awaitAndDraw(view, notifications, 0, canvas);
+            assertEquals(0, view.getRenderedViewportTopRow());
+            Method drag = TerminalView.class.getDeclaredMethod("doScroll", android.view.MotionEvent.class, int.class);
+            drag.setAccessible(true);
+            int before = notifications[0];
+            drag.invoke(view, null, -2);
+            awaitAndDraw(view, notifications, before, canvas);
+            assertEquals("main callback must preserve scroll intent", -2, view.getTopRow());
+            assertEquals(-2, view.getRenderedViewportTopRow());
+            assertTrue(view.getCurrentRenderFrame().screen.getTranscriptText().startsWith("C"));
+            // If the real callback were filtered out, this follow-to-tail would never happen.
+            before = notifications[0];
+            Method write = input.getClass().getDeclaredMethod("write", byte[].class, int.class, int.class);
+            write.setAccessible(true);
+            byte[] more = "\r\nMORE".getBytes(StandardCharsets.UTF_8);
+            assertTrue((boolean) write.invoke(input, more, 0, more.length));
+            worker.requestAppend();
+            awaitAndDraw(view, notifications, before, canvas);
+            assertEquals(0, view.getTopRow());
+            if (view.getRenderedViewportTopRow() != 0)
+                awaitAndDraw(view, notifications, notifications[0], canvas);
+            assertTrue(view.getCurrentRenderFrame().screen.getTranscriptText().contains("MORE"));
+        } finally {
+            worker.stop();
+            assertTrue(worker.awaitStopped(3000));
+        }
     }
 
     @Test
