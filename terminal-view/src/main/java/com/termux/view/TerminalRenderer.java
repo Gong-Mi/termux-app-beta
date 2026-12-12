@@ -254,6 +254,18 @@ public final class TerminalRenderer {
                 codePointWcWidth = 1;
                 measuredCodePointWidth = asciiMeasures[charAtIndex];
                 fontWidthMismatch = asciiWidthMismatch[charAtIndex];
+            } else if (charAtIndex == 0x2580 || charAtIndex == 0x2584 || charAtIndex == 0x2588) {
+                // Block elements are painted as cell rectangles by drawTextRun's
+                // fast path, never as glyphs. Their advance must not be taken from
+                // the font: a missing or non-matching block glyph otherwise makes
+                // fontWidthMismatch split every cell into its own run. Treat them
+                // as one cell with the renderer's fixed width so uniform block rows
+                // coalesce into one rect pair.
+                charsForCodePoint = 1;
+                codePoint = charAtIndex;
+                codePointWcWidth = 1;
+                measuredCodePointWidth = mFontWidth;
+                fontWidthMismatch = false;
             } else {
                 final boolean charIsHighsurrogate = Character.isHighSurrogate(charAtIndex);
                 charsForCodePoint = charIsHighsurrogate ? 2 : 1;

@@ -154,6 +154,7 @@ public final class TerminalRendererArtPerf {
             require(root.hasDisplayList(), scenario + ": outer RenderNode has no display list after endRecording");
             TerminalRenderStepMetrics.Snapshot metrics = renderer.getAndResetRenderStepDelta();
             assertFullVisit(scenario, frame, metrics);
+            assertScenarioCounters(scenario, metrics);
 
             if (iteration < warmups) {
                 System.out.printf(Locale.US, "RENDER_WARMUP | scenario=%s | iteration=%d | renderNs=%d\n",
@@ -360,6 +361,27 @@ public final class TerminalRendererArtPerf {
                 + metrics.visitedRows + " skipped=" + metrics.skippedRows);
         require(metrics.visitedCells == (long) COLUMNS * ROWS,
             scenario + ": expected every terminal cell scanned; observed=" + metrics.visitedCells);
+    }
+
+    private static void assertScenarioCounters(String scenario, TerminalRenderStepMetrics.Snapshot metrics) {
+        if ("block_runs".equals(scenario)) {
+            // Uniform block rows must take the rect fast path: no glyph
+            // measurement, no WcWidth lookup, and at most one upper/lower pair
+            // per visible row instead of one rect per cell.
+            require(metrics.drawTextRunCalls == 0 && metrics.wcWidthCalls == 0
+                    && metrics.glyphMeasureCalls == 0 && metrics.drawRectCalls <= ROWS * 2,
+                scenario + ": block rows were split into text/glyph runs; textRun=" + metrics.drawTextRunCalls
+                    + " wcWidth=" + metrics.wcWidthCalls + " measure=" + metrics.glyphMeasureCalls
+                    + " rect=" + metrics.drawRectCalls);
+        } else if ("plain_ascii".equals(scenario)) {
+            require(metrics.drawTextRunCalls == ROWS && metrics.drawRectCalls == 0,
+                scenario + ": expected one text run per row; textRun=" + metrics.drawTextRunCalls
+                    + " rect=" + metrics.drawRectCalls);
+        } else if ("blank_and_space_rows".equals(scenario)) {
+            require(metrics.drawTextRunCalls == 0 && metrics.drawRectCalls == 0,
+                scenario + ": blank rows must not emit text or rect draws; textRun="
+                    + metrics.drawTextRunCalls + " rect=" + metrics.drawRectCalls);
+        }
     }
 
     private static void printSummary(String scenario, long[] renderNs, long[] envelopeNs,
