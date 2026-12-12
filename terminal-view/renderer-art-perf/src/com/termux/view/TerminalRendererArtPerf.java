@@ -41,7 +41,8 @@ public final class TerminalRendererArtPerf {
     private static final int CURSOR_ROW = 10;
     private static final int CURSOR_COL = 33;
     private static final String[] SCENARIOS = new String[] {
-        "plain_ascii", "block_runs", "blank_and_space_rows", "mixed_styles", "selection_and_cursor"
+        "plain_ascii", "block_runs", "block_cursor", "non_bmp", "wide_combining",
+        "blank_and_space_rows", "mixed_styles", "selection_and_cursor"
     };
 
     private TerminalRendererArtPerf() { }
@@ -224,7 +225,7 @@ public final class TerminalRendererArtPerf {
             }
         }
         input.append("\033[0m");
-        if ("selection_and_cursor".equals(scenario)) {
+        if ("selection_and_cursor".equals(scenario) || "block_cursor".equals(scenario)) {
             input.append("\033[?25h\033[").append(CURSOR_ROW + 1).append(';').append(CURSOR_COL + 1).append('H');
         } else {
             input.append("\033[?25l");
@@ -246,9 +247,15 @@ public final class TerminalRendererArtPerf {
         if ("plain_ascii".equals(scenario)) {
             return repeatToColumns("ASCII " + twoDigits(row) + " | Termux renderer ART 0123456789 abcdefghijklmnopqrstuvwxyz ", COLUMNS, row);
         }
-        if ("block_runs".equals(scenario)) {
+        if ("block_runs".equals(scenario) || "block_cursor".equals(scenario)) {
             char block = row < ROWS / 3 ? '\u2580' : row < (ROWS * 2) / 3 ? '\u2584' : '\u2588';
             return repeat(block, COLUMNS);
+        }
+        if ("non_bmp".equals(scenario)) {
+            return repeat("\uD83D\uDE00", COLUMNS / 2);
+        }
+        if ("wide_combining".equals(scenario)) {
+            return repeat("中", 20) + repeat("e\u0301", 20) + repeat(" ", 20);
         }
         if ("blank_and_space_rows".equals(scenario)) {
             return repeat(' ', COLUMNS);
@@ -280,6 +287,12 @@ public final class TerminalRendererArtPerf {
         return new String(data);
     }
 
+    private static String repeat(String value, int count) {
+        StringBuilder result = new StringBuilder(value.length() * count);
+        for (int i = 0; i < count; i++) result.append(value);
+        return result.toString();
+    }
+
     private static String twoDigits(int value) {
         return value < 10 ? "0" + value : Integer.toString(value);
     }
@@ -292,7 +305,7 @@ public final class TerminalRendererArtPerf {
                 char[] text = frame.screen.rowAtExternal(row).textForRenderer();
                 for (int col = 0; col < COLUMNS; col++) require(text[col] < 0x80, "plain_ascii contains non-ASCII data");
             }
-        } else if ("block_runs".equals(scenario)) {
+        } else if ("block_runs".equals(scenario) || "block_cursor".equals(scenario)) {
             int upper = 0, lower = 0, full = 0;
             for (int row = 0; row < ROWS; row++) {
                 char[] text = frame.screen.rowAtExternal(row).textForRenderer();
@@ -359,8 +372,17 @@ public final class TerminalRendererArtPerf {
         require(metrics.visitedRows == expectedRows && metrics.skippedRows == 0,
             scenario + ": expected full row recording visited=" + expectedRows + " skipped=0, observed visited="
                 + metrics.visitedRows + " skipped=" + metrics.skippedRows);
-        require(metrics.visitedCells == (long) COLUMNS * ROWS,
-            scenario + ": expected every terminal cell scanned; observed=" + metrics.visitedCells);
+        long expectedCells = (long) COLUMNS * ROWS;
+        if ("non_bmp".equals(scenario)) {
+            // Each emoji is one scanned code point covering two terminal cells.
+            expectedCells = (long) (COLUMNS / 2) * ROWS;
+        } else if ("wide_combining".equals(scenario)) {
+            // 20 wide CJK + 20 base letters with combining marks + 20 spaces.
+            expectedCells = 60L * ROWS;
+        }
+        require(metrics.visitedCells == expectedCells,
+            scenario + ": expected every terminal cell scanned; expected=" + expectedCells
+                + " observed=" + metrics.visitedCells);
     }
 
     private static void assertScenarioCounters(String scenario, TerminalRenderStepMetrics.Snapshot metrics) {
@@ -373,6 +395,22 @@ public final class TerminalRendererArtPerf {
                 scenario + ": block rows were split into text/glyph runs; textRun=" + metrics.drawTextRunCalls
                     + " wcWidth=" + metrics.wcWidthCalls + " measure=" + metrics.glyphMeasureCalls
                     + " rect=" + metrics.drawRectCalls);
+        } else if ("block_cursor".equals(scenario)) {
+            // The cursor run must leave the rect fast path and still produce a
+            // text draw; the rest of the block rows remain rects.
+            require(metrics.drawTextRunCalls > 0 && metrics.drawRectCalls > 0,
+                scenario + ": cursor block run did not fall back to text; textRun="
+                    + metrics.drawTextRunCalls + " rect=" + metrics.drawRectCalls);
+        } else if ("non_bmp".equals(scenario)) {
+            require(metrics.wcWidthCalls > 0 && metrics.glyphMeasureCalls > 0
+                    && metrics.drawTextRunCalls > 0,
+                scenario + ": supplementary code points were not measured/drawn; wcWidth="
+                    + metrics.wcWidthCalls + " measure=" + metrics.glyphMeasureCalls
+                    + " textRun=" + metrics.drawTextRunCalls);
+        } else if ("wide_combining".equals(scenario)) {
+            require(metrics.wcWidthCalls > 0 && metrics.drawTextRunCalls > 0,
+                scenario + ": wide/combining path was not exercised; wcWidth="
+                    + metrics.wcWidthCalls + " textRun=" + metrics.drawTextRunCalls);
         } else if ("plain_ascii".equals(scenario)) {
             require(metrics.drawTextRunCalls == ROWS && metrics.drawRectCalls == 0,
                 scenario + ": expected one text run per row; textRun=" + metrics.drawTextRunCalls

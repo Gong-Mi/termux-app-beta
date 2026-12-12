@@ -12,7 +12,7 @@ These runners are repository-local reproductions for an Android/Termux host. Eac
 | `local-socket-behavior` | Host ASan and syscall facts, a Java/native pathname boundary comparison, and RED/GREEN production native `accept()` behavior under ART. |
 | `am-socket-art-behavior` | Production `termux-shared` Java am/socket response, early peer-close recovery, subsequent client handling, and socket-fd cleanup under ART. |
 | `row-cache-art-behavior` | `TerminalRenderer` row-cache decisions and real `RenderNode` display-list presence under ART, including viewport-scroll cache shifting, positive system-font width/line-height checks, and per-render recording time. |
-| `renderer-art-perf` | CPU-side `TerminalRenderer.render()` display-list recording time with real `RenderNode`/`RecordingCanvas` across ASCII, block, blank, mixed-style, and selection/cursor workloads; no GPU, presentation, FPS, or jank claim. |
+| `renderer-art-perf` | CPU-side `TerminalRenderer.render()` display-list recording time with real `RenderNode`/`RecordingCanvas` across ASCII, block, block-cursor, non-BMP, wide/combining, blank, mixed-style, and selection/cursor workloads; no GPU, presentation, FPS, or jank claim. |
 
 ## New-device procedure
 

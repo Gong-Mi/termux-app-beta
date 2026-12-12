@@ -111,7 +111,7 @@ th_run_app_process "$WORK" "$WORK/renderer-art-perf-runtime.jar" "$WORK/native" 
 PROBE_RC=$?
 set -e
 [[ -f "$OUT/render.receipt" ]] && cat "$OUT/render.receipt"
-EXPECTED_TIMINGS=$((5 * REPEATS))
+EXPECTED_TIMINGS=$((8 * REPEATS))
 ACTUAL_TIMINGS=0
 SUMMARY_COUNT=0
 if [[ -f "$OUT/render.receipt" ]]; then
@@ -119,9 +119,9 @@ if [[ -f "$OUT/render.receipt" ]]; then
     SUMMARY_COUNT="$(grep -Fc 'RENDER_SUMMARY |' "$OUT/render.receipt" || true)"
 fi
 if (( PROBE_RC != 0 )) || [[ ! -f "$OUT/render.receipt" ]] || \
-   ! grep -Fq "TERMINAL_RENDERER_ART_PERF_PASS | scenarios=5 | repeatsPerScenario=$REPEATS | warmupsPerScenario=$WARMUPS" "$OUT/render.receipt" || \
+   ! grep -Fq "TERMINAL_RENDERER_ART_PERF_PASS | scenarios=8 | repeatsPerScenario=$REPEATS | warmupsPerScenario=$WARMUPS" "$OUT/render.receipt" || \
    grep -Fq 'TERMINAL_RENDERER_ART_PERF_FAIL' "$OUT/render.receipt" || \
-   (( ACTUAL_TIMINGS != EXPECTED_TIMINGS || SUMMARY_COUNT != 5 )); then
+   (( ACTUAL_TIMINGS != EXPECTED_TIMINGS || SUMMARY_COUNT != 8 )); then
     printf 'FAIL | renderer ART receipt | child_exit=%s timings=%s expected=%s summaries=%s\n' \
         "$PROBE_RC" "$ACTUAL_TIMINGS" "$EXPECTED_TIMINGS" "$SUMMARY_COUNT"
     exit 4
@@ -133,7 +133,7 @@ fi
         "$WORK/renderer-art-perf-runtime.jar" "$WORK/canary.receipt" \
         "$OUT/render.receipt" "$OUT/gradle.log"
 } >"$OUT/SHA256SUMS"
-printf 'PASS | renderer timing receipt | scenarios=5 samples=%s repeats_per_scenario=%s\n' \
+printf 'PASS | renderer timing receipt | scenarios=8 samples=%s repeats_per_scenario=%s\n' \
     "$ACTUAL_TIMINGS" "$REPEATS"
 printf 'ART_RECEIPT=%s/render.receipt\nART_SHA256SUMS=%s/SHA256SUMS\n' "$OUT" "$OUT"
 exit 0

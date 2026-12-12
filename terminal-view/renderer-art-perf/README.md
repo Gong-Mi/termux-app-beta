@@ -21,6 +21,9 @@ Scenarios:
 
 - `plain_ascii`: 80×24 plain ASCII text.
 - `block_runs`: screen rows formed from runs of U+2580, U+2584, or U+2588, exercising the renderer's solid-block path and asserting that it stays a rect path (no glyph measurement, no WcWidth calls, no text runs, at most two rects per row).
+- `block_cursor`: the same block rows with a visible block cursor; the cursor run must leave the rect fast path and still issue a text draw.
+- `non_bmp`: supplementary-plane emoji rows; must exercise WcWidth, glyph measurement and text drawing.
+- `wide_combining`: wide CJK cells plus combining marks; must exercise the non-ASCII width/combining path.
 - `blank_and_space_rows`: 12 untouched blank-input rows plus 12 explicitly written space rows.
 - `mixed_styles`: bold, underline, indexed foreground and background SGR styles; fixture styles are checked in the captured model.
 - `selection_and_cursor`: visible block cursor plus a rectangular selection projection.
