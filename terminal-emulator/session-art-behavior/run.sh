@@ -59,7 +59,9 @@ printf 'repo=%s\nbranch=%s\nhead=%s\n' "$REPO" "$(git -C "$REPO" branch --show-c
 printf 'receipt=%s\nwork_root=%s\nrun_uid=%s\nnegative_control=%s\n' "$RUN_DIR" "$WORK_ROOT" "$HOST_UID" "$NEGATIVE_CONTROL"
 printf 'Android=%s sdk=%s SDK_ROOT=%s NDK_ROOT=%s APP_PROCESS=%s\n' "$ANDROID_RELEASE" "$ANDROID_API" "$SDK_ROOT" "$NDK_ROOT" "$APP_PROCESS"
 
-if ! th_gradle :terminal-emulator:externalNativeBuildDebug :terminal-emulator:compileDebugJavaWithJavac >"$RUN_DIR/gradle.log" 2>&1; then
+# The native canary and probe consume only arm64. Do not gate this on other
+# ABIs' compiler runtimes. This does not change release or CI ABI filters.
+if ! th_gradle ':terminal-emulator:buildNdkBuildDebug[arm64-v8a]' :terminal-emulator:compileDebugJavaWithJavac >"$RUN_DIR/gradle.log" 2>&1; then
     cat "$RUN_DIR/gradle.log"
     printf 'FAIL | locked offline Gradle compilation\n'
     exit 1
@@ -71,11 +73,16 @@ CLASSES_DIR="$MODULE/build/intermediates/javac/debug/compileDebugJavaWithJavac/c
 [[ -d "$CLASSES_DIR/com/termux/terminal" ]] || { printf 'FAIL | production classes missing: %s\n' "$CLASSES_DIR"; exit 2; }
 mapfile -t PRODUCTION_CLASSES < <(find "$CLASSES_DIR" -type f -name '*.class' -print | sort)
 [[ ${#PRODUCTION_CLASSES[@]} -gt 0 ]] || { printf 'FAIL | no compiled terminal-emulator classes\n'; exit 2; }
-LIB_SOURCE=""
-while IFS= read -r candidate; do LIB_SOURCE="$candidate"; done < <(
-    find "$MODULE/build/intermediates/cxx" -type f -name libtermux.so -path '*/arm64-v8a/*' -print 2>/dev/null | sort
-)
-[[ -n "$LIB_SOURCE" && -f "$LIB_SOURCE" ]] || { printf 'FAIL | arm64-v8a libtermux.so missing\n'; exit 2; }
+# Refuse an ambiguous stale build rather than choosing a sorted Release library.
+shopt -s nullglob
+native_outputs=("$MODULE"/build/intermediates/cxx/Debug/*/obj/local/arm64-v8a/libtermux.so)
+shopt -u nullglob
+if (( ${#native_outputs[@]} != 1 )); then
+    printf 'FAIL | expected exactly one Debug arm64-v8a libtermux.so, found %d; use an isolated checkout\n' "${#native_outputs[@]}"
+    exit 2
+fi
+LIB_SOURCE="${native_outputs[0]}"
+printf 'NATIVE_INPUT=%s\n' "$LIB_SOURCE"
 ANNOTATION_JAR="$(find "$GRADLE_USER_HOME/caches/modules-2/files-2.1/androidx.annotation/annotation" \
     -type f -name 'annotation-1.3.0.jar' -print 2>/dev/null | sort | tail -n 1)"
 [[ -n "$ANNOTATION_JAR" && -f "$ANNOTATION_JAR" ]] || { printf 'FAIL | cached androidx annotation jar missing\n'; exit 2; }

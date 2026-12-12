@@ -2,6 +2,10 @@
 
 This probe exercises the checkout's real `TerminalSession`, `TerminalParserWorker`, and `TerminalEmulator` under Android's `/system/bin/app_process64`, using the module's real `libtermux.so` and `JNI.createSubprocess()`. The child is Android's `/system/bin/sh`; it is not an installed Termux app, bootstrap, emulator, or mock PTY.
 
+This device-only probe builds just the arm64-v8a native task. It requires a single
+Debug arm64 output in the checkout and rejects ambiguous CXX configurations;
+it is not an all-ABI release build. Use an isolated tree when changing NDKs.
+
 ## What it verifies
 
 - An empty per-run working directory and empty child environment (`String[0]`).
@@ -20,7 +24,7 @@ This probe exercises the checkout's real `TerminalSession`, `TerminalParserWorke
 ./terminal-emulator/session-art-behavior/run.sh --negative-control
 ```
 
-The runner invokes only the offline Gradle compilation tasks `:terminal-emulator:externalNativeBuildDebug` and `:terminal-emulator:compileDebugJavaWithJavac`. It packages the DEX in a read-only JAR and makes the copied native library read-only. The intentional negative control omits the ASCII/CJK shell echo; the screen-text assertion must fail in the ART receipt, and the runner returns nonzero.
+The runner invokes only the offline Gradle compilation tasks `:terminal-emulator:buildNdkBuildDebug[arm64-v8a]` and `:terminal-emulator:compileDebugJavaWithJavac`. It packages the DEX in a read-only JAR and makes the copied native library read-only. The intentional negative control omits the ASCII/CJK shell echo; the screen-text assertion must fail in the ART receipt, and the runner returns nonzero.
 
 ## Requirements
 
