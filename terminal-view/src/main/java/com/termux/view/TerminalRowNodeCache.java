@@ -62,6 +62,16 @@ final class TerminalRowNodeCache {
         }
 
         if (frameInvalidated) {
+            if (mRowCount > rowCount) {
+                // Shrinking the viewport must not retain rows or RenderNodes from
+                // the previous larger frame; otherwise the cache keeps the peak
+                // row-object/display-list footprint until the view grows again.
+                Arrays.fill(mRows, rowCount, mRows.length, null);
+                Arrays.fill(mNodes, rowCount, mNodes.length, null);
+                Arrays.fill(mCursorCols, rowCount, mCursorCols.length, 0);
+                Arrays.fill(mSelX1s, rowCount, mSelX1s.length, 0);
+                Arrays.fill(mSelX2s, rowCount, mSelX2s.length, 0);
+            }
             Arrays.fill(mRows, 0, rowCount, null);
             mPalette = Arrays.copyOf(palette, palette.length);
             mReverseVideo = frame.reverseVideo;

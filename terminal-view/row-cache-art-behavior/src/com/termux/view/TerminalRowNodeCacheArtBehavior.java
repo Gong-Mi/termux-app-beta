@@ -116,6 +116,11 @@ public final class TerminalRowNodeCacheArtBehavior {
         // The per-row cache must shift with the viewport instead of re-recording all
         // visible rows; only the newly exposed row is recorded.
         append(emulator, "ROW44444\r\n");
+        append(emulator, "ROW55555\r\n");
+        append(emulator, "ROW66666\r\n");
+        append(emulator, "ROW77777\r\n");
+        append(emulator, "ROW88888\r\n");
+        append(emulator, "ROW99999\r\n");
         current = capture(emulator, previous.screen, -1, -1, -1, -1);
         result = render(renderer, current, INITIAL_CANVAS_WIDTH);
         assertFull("scroll baseline", renderer, current, result);
@@ -132,6 +137,29 @@ public final class TerminalRowNodeCacheArtBehavior {
         result = render(renderer, current, INITIAL_CANVAS_WIDTH);
         assertScroll("scroll forward one row", renderer, previous, current, result, 1);
         printPass("scroll forward one row", result, "recordedRows=[new bottom row]; other 3 rows reused");
+        previous = current;
+
+        current = captureAt(emulator, -2, previous.screen, -1, -1, -1, -1);
+        result = render(renderer, current, INITIAL_CANVAS_WIDTH);
+        assertScroll("scroll two rows back", renderer, previous, current, result, 2);
+        printPass("scroll two rows back", result, "two newly exposed top rows recorded; two rows reused");
+        previous = current;
+
+        current = captureAt(emulator, 0, previous.screen, -1, -1, -1, -1);
+        result = render(renderer, current, INITIAL_CANVAS_WIDTH);
+        assertScroll("scroll two rows forward", renderer, previous, current, result, 2);
+        printPass("scroll two rows forward", result, "two newly exposed bottom rows recorded; two rows reused");
+        previous = current;
+
+        current = captureAt(emulator, -5, previous.screen, -1, -1, -1, -1);
+        result = render(renderer, current, INITIAL_CANVAS_WIDTH);
+        assertScroll("non-contiguous viewport jump", renderer, previous, current, result, 4);
+        printPass("non-contiguous viewport jump", result, "delta >= rowCount clears the cache and records all rows");
+        previous = current;
+
+        current = capture(emulator, previous.screen, -1, -1, -1, -1);
+        result = render(renderer, current, INITIAL_CANVAS_WIDTH);
+        assertFull("jump reset baseline", renderer, current, result);
         previous = current;
 
         // Change only screen row 1 through the real emulator parser. Snapshot capture
@@ -197,6 +225,7 @@ public final class TerminalRowNodeCacheArtBehavior {
         current = capture(emulator, previous.screen, 1, 1, 5, 2);
         result = render(renderer, current, INITIAL_CANVAS_WIDTH);
         assertFull("row count 5 to 4", renderer, current, result);
+        assertCacheTailCleared(renderer, 4, "row count 5 to 4");
         printPass("row count 5 to 4", result, "4/4 visible rows recorded without array growth");
         previous = current;
 
@@ -489,6 +518,23 @@ public final class TerminalRowNodeCacheArtBehavior {
                 name + ": cached cursor projection mismatch at row " + row);
             require(selX1s[index] == selectionX1(frame, row) && selX2s[index] == selectionX2(frame, row),
                 name + ": cached selection projection mismatch at row " + row);
+        }
+    }
+
+    private static void assertCacheTailCleared(TerminalRenderer renderer, int rowCount, String name) {
+        Object cache = readField(renderer, "mRowNodeCache");
+        require(cache != null, name + ": TerminalRenderer did not create TerminalRowNodeCache");
+        RenderNode[] nodes = (RenderNode[]) readField(cache, "mNodes");
+        TerminalRenderRow[] rows = (TerminalRenderRow[]) readField(cache, "mRows");
+        require(rows.length >= rowCount && nodes.length >= rowCount,
+            name + ": cache arrays shorter than rowCount");
+        for (int index = rowCount; index < rows.length; index++) {
+            require(rows[index] == null,
+                name + ": stale row retained in cache tail at index " + index);
+        }
+        for (int index = rowCount; index < nodes.length; index++) {
+            require(nodes[index] == null,
+                name + ": stale RenderNode retained in cache tail at index " + index);
         }
     }
 
