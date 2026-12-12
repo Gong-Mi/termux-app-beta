@@ -1,6 +1,6 @@
 # ART and host test harnesses
 
-These six runners are repository-local reproductions for an Android/Termux host. Each runner supports `--preflight`; run that before the full probe. The scripts do not install, remove, or force-stop packages, do not use `su`, and do not download dependencies.
+These runners are repository-local reproductions for an Android/Termux host. Each runner supports `--preflight`; run that before the full probe. The scripts do not install, remove, or force-stop packages, do not use `su`, and do not download dependencies.
 
 ## Coverage
 
@@ -11,7 +11,8 @@ These six runners are repository-local reproductions for an Android/Termux host.
 | `session-art-behavior` | The production `TerminalSession` → PTY → parser worker → emulator behavior, screen/cursor/style results, exit callback, and PTMX cleanup under ART. |
 | `local-socket-behavior` | Host ASan and syscall facts, a Java/native pathname boundary comparison, and RED/GREEN production native `accept()` behavior under ART. |
 | `am-socket-art-behavior` | Production `termux-shared` Java am/socket response, early peer-close recovery, subsequent client handling, and socket-fd cleanup under ART. |
-| `row-cache-art-behavior` | `TerminalRenderer` row-cache decisions and real `RenderNode` display-list presence under ART, including positive system-font width/line-height checks. |
+| `row-cache-art-behavior` | `TerminalRenderer` row-cache decisions and real `RenderNode` display-list presence under ART, including viewport-scroll cache shifting, positive system-font width/line-height checks, and per-render recording time. |
+| `renderer-art-perf` | CPU-side `TerminalRenderer.render()` display-list recording time with real `RenderNode`/`RecordingCanvas` across ASCII, block, blank, mixed-style, and selection/cursor workloads; no GPU, presentation, FPS, or jank claim. |
 
 ## New-device procedure
 
@@ -26,14 +27,15 @@ for runner in \
   terminal-emulator/session-art-behavior/run.sh \
   termux-shared/local-socket-behavior/run.sh \
   termux-shared/am-socket-art-behavior/run.sh \
-  terminal-view/row-cache-art-behavior/run.sh
+  terminal-view/row-cache-art-behavior/run.sh \
+  terminal-view/renderer-art-perf/run.sh
 do
   "$runner" --preflight || exit $?
   "$runner" || exit $?
 done
 ```
 
-Preflight reports each prerequisite name, resolved path, and `OK`/`MISSING`, plus Android release/API and the current host UID. It must return zero before the runner builds or starts its probe. None of these six harnesses uses `perf_event_paranoid`.
+Preflight reports each prerequisite name, resolved path, and `OK`/`MISSING`, plus Android release/API and the current host UID. It must return zero before the runner builds or starts its probe. None of these harnesses uses `perf_event_paranoid`.
 
 `TERMUX_TEST_WORK_ROOT` is the work root when set; each run creates a unique harness-prefixed subdirectory. If it is unset, the default is `${TMPDIR:-$HOME/.cache}/termux-harness/<harness-name>/`. Runs that invoke Gradle keep `gradle.lock` in that root and use only the explicitly documented offline compile tasks. Receipts, logs, class files, DEX/JARs, and native outputs stay in each run directory.
 
