@@ -5,6 +5,7 @@ package com.termux.terminal;
  * The snapshot owns all row arrays; later TerminalBuffer mutations cannot change it.
  */
 public final class TerminalScreenSnapshot {
+    private final Object bufferIdentity;
     private final int firstExternalRow;
     private final int columns;
     private final int screenRows;
@@ -12,8 +13,9 @@ public final class TerminalScreenSnapshot {
     private final int[] internalRows;
     private final TerminalRenderRow[] rows;
 
-    private TerminalScreenSnapshot(int firstExternalRow, int columns, int screenRows, int activeTranscriptRows,
-                                 int[] internalRows, TerminalRenderRow[] rows) {
+    private TerminalScreenSnapshot(Object bufferIdentity, int firstExternalRow, int columns, int screenRows,
+                                   int activeTranscriptRows, int[] internalRows, TerminalRenderRow[] rows) {
+        this.bufferIdentity = bufferIdentity;
         this.firstExternalRow = firstExternalRow;
         this.columns = columns;
         this.screenRows = screenRows;
@@ -37,6 +39,8 @@ public final class TerminalScreenSnapshot {
         if (endExternalRow < firstExternalRow) {
             throw new IllegalArgumentException("endExternalRow < firstExternalRow");
         }
+        // Main and alternate screens have independent dirty journals even when row numbers match.
+        if (previous != null && previous.bufferIdentity != screen.mSnapshotIdentity) previous = null;
         TerminalRenderRow[] rows = new TerminalRenderRow[endExternalRow - firstExternalRow];
         int[] internalRows = new int[rows.length];
         for (int i = 0; i < rows.length; i++) {
@@ -50,7 +54,7 @@ public final class TerminalScreenSnapshot {
                 rows[i] = new TerminalRenderRow(source, columns);
             }
         }
-        return new TerminalScreenSnapshot(firstExternalRow, columns, screen.mScreenRows,
+        return new TerminalScreenSnapshot(screen.mSnapshotIdentity, firstExternalRow, columns, screen.mScreenRows,
             screen.getActiveTranscriptRows(), internalRows, rows);
     }
 
