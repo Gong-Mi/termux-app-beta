@@ -82,6 +82,53 @@ public class TerminalSessionDetachedRouteTest extends TestCase {
         }
     }
 
+    public void testStoppedHistoryCanMoveAndReturnToTailWithoutWorker() throws Exception {
+        Fixture f = new Fixture();
+        f.append("first\r\nsecond\r\nthird\r\nfourth\r\nfifth\r\nlast");
+        TerminalParserWorker worker = installWorker(f);
+        worker.requestFinish(7);
+        worker.start();
+        try {
+            assertTrue(worker.awaitStopped(3000));
+            List<TerminalModelFrame> seen = new ArrayList<>();
+            f.session.setFrameSink(frame -> {
+                assertFalse(Thread.holdsLock(f.session));
+                assertFalse(Thread.holdsLock(f.emulator));
+                seen.add(frame);
+            });
+            assertEquals(1, seen.size());
+            TerminalModelFrame tail = seen.get(0);
+            assertTrue(tail.activeTranscriptRows > 1);
+            f.session.setViewport(-999);
+            assertEquals("stopped viewport must publish history", 2, seen.size());
+            assertEquals(-tail.activeTranscriptRows, seen.get(1).topRow);
+            assertTrue(seen.get(1).screen.getTranscriptText().contains("first"));
+            f.session.setViewport(-1);
+            assertEquals(-1, seen.get(2).topRow);
+            f.session.setViewport(0);
+            assertSame(tail, seen.get(3));
+            assertTrue(seen.get(3).screen.getTranscriptText().contains("Process completed"));
+            assertFalse(f.session.isRunning());
+            assertTrue(worker.isStopped());
+        } finally {
+            worker.stop();
+            assertTrue(worker.awaitStopped(3000));
+        }
+    }
+
+    public void testFailedWithoutWorkerCanBrowseHistory() {
+        Fixture f = new Fixture();
+        f.append("head\r\nb\r\nc\r\nd\r\ne");
+        f.session.onParserWorkerFailure(new IllegalStateException("fixture"));
+        List<TerminalModelFrame> frames = new ArrayList<>();
+        f.session.setFrameSink(frames::add);
+        f.session.setViewport(-1);
+        assertEquals(2, frames.size());
+        assertEquals(-1, frames.get(1).topRow);
+        f.session.setViewport(0);
+        assertTrue(frames.get(2).screen.getTranscriptText().contains("Session failed"));
+    }
+
     public void testFailureWhileDetachedRetainsFailureBanner() {
         Fixture f = new Fixture();
         f.append("before failure");

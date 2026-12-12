@@ -27,6 +27,27 @@ public class ResizeTest extends TerminalTestCase {
 		enterString("\033[?1049l").assertLinesAre("a  ", "def", "$  ").assertCursorAt(2, 1);
 	}
 
+    public void testShrinkAlternateKeepsLogicalTailAtEveryRingOrigin() {
+        for (int origin = 0; origin < 8; origin++) {
+            withTerminalSized(4, 8).enterString("main\033[?1049h");
+            if (origin != 0) enterString("\033[" + origin + "S");
+            enterString("\033[HA\r\nB\r\nC\r\nD\r\nE\r\nF\r\nG\r\nH");
+            assertLinesAre("A   ", "B   ", "C   ", "D   ", "E   ", "F   ", "G   ", "H   ");
+            resize(4, 4).assertCursorAt(3, 1).assertLinesAre("E   ", "F   ", "G   ", "H   ");
+            assertEquals(0, mTerminal.getScreen().getActiveTranscriptRows());
+            enterString("\r\nI").assertLinesAre("F   ", "G   ", "H   ", "I   ");
+        }
+    }
+
+    public void testShrinkAlternatePreservesWrappedAndStyledRows() {
+        withTerminalSized(4, 8).enterString("\033[?1049h\033[3S\033[5;1H\033[31mABCDx\033[0m\r\nG\r\nH");
+        long style = mTerminal.getScreen().getStyleAt(4, 0);
+        assertTrue(mTerminal.getScreen().getLineWrap(4));
+        resize(4, 4).assertLinesAre("ABCD", "x   ", "G   ", "H   ");
+        assertEquals(style, mTerminal.getScreen().getStyleAt(0, 0));
+        assertTrue(mTerminal.getScreen().getLineWrap(0));
+    }
+
 	public void testShrinkingInAltBuffer() {
 		final int rows = 5;
 		final int cols = 3;
