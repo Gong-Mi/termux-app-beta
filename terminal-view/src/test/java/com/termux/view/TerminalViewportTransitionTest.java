@@ -59,6 +59,7 @@ public class TerminalViewportTransitionTest {
         final TerminalParserWorker worker;
         final Object input;
         int callbacks;
+        TerminalView receiver = view;
 
         Fixture() throws Exception {
             TerminalSessionClient client = (TerminalSessionClient) Proxy.newProxyInstance(
@@ -67,7 +68,7 @@ public class TerminalViewportTransitionTest {
                     if (m.getName().equals("onTextChanged")) {
                         assertSame(Looper.getMainLooper(), Looper.myLooper());
                         callbacks++;
-                        view.onScreenUpdated();
+                        receiver.onScreenUpdated();
                     }
                     return null;
                 });
@@ -155,6 +156,54 @@ public class TerminalViewportTransitionTest {
             assertTrue(f.worker.awaitStopped(3000));
             assertEquals(8, f.em.getScreen().getActiveRows() - f.em.getScreen().getActiveTranscriptRows());
             assertNull(f.session.getFailureCause());
+        }
+    }
+
+    @Test public void newAttachmentResetsTheWorkerAndViewToTheSameViewport() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.worker.start();
+            f.nextFrame();
+            f.view.doScroll(null, -2);
+            f.nextFrame();
+            assertEquals(-2, f.view.getRenderedViewportTopRow());
+            TerminalView next = new TerminalView(RuntimeEnvironment.getApplication(), null);
+            next.setTextSize(18);
+            next.setTerminalViewClient(f.view.mClient);
+            int old = f.callbacks;
+            f.receiver = next;
+            next.attachSession(f.session);
+            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+            while (old == f.callbacks && System.nanoTime() < end) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle();
+                if (old == f.callbacks) Thread.sleep(2);
+            }
+            assertTrue(f.callbacks > old);
+            next.onDraw(f.canvas);
+            assertNotNull(next.getCurrentRenderFrame());
+            assertEquals(0, next.getTopRow());
+            assertEquals("re-attach must not replay the previous View's offset", 0, next.getRenderedViewportTopRow());
+        }
+    }
+
+    @Test public void pinnedHistoryAndReEnablingFollowWorkEvenWithoutMoreOutput() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.worker.start();
+            f.nextFrame();
+            f.session.requestToggleAutoScrollDisabled();
+            f.nextFrame();
+            f.view.doScroll(null, -2);
+            f.nextFrame();
+            assertEquals(-2, f.view.getRenderedViewportTopRow());
+            f.append("\r\nmore");
+            f.nextFrame();
+            assertEquals(-3, f.view.getTopRow());
+            if (f.view.getRenderedViewportTopRow() != -3) f.nextFrame();
+            assertEquals(-3, f.view.getRenderedViewportTopRow());
+            f.session.requestToggleAutoScrollDisabled();
+            f.nextFrame();
+            assertEquals(0, f.view.getTopRow());
+            if (f.view.getRenderedViewportTopRow() != 0) f.nextFrame();
+            assertEquals(0, f.view.getRenderedViewportTopRow());
         }
     }
 

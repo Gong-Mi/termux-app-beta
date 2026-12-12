@@ -212,6 +212,9 @@ public final class TerminalSession extends TerminalOutput {
             TerminalModelFrame frame = inactiveFrame(0);
             if (frame != null) route.publishFrame(frame);
         } else if (requestPublish) {
+            // A new View starts at the tail. Also overwrite a pending drag before the
+            // idle-session republish; a stale offset would desync selection and pixels.
+            if (mLastViewportTopRow != Integer.MIN_VALUE && mLastViewportTopRow != 0) setViewport(0);
             worker.requestFramePublish();
         }
     }
