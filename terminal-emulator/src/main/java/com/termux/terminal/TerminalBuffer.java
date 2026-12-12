@@ -250,8 +250,7 @@ public final class TerminalBuffer {
     }
 
     /**
-     * Resize the screen which this transcript backs. Currently, this only works if the number of columns does not
-     * change or the rows expand (that is, it only works when shrinking the number of rows).
+     * Resize the screen, retaining rows directly when possible and reflowing when columns change.
      *
      * @param newColumns The number of columns the screen should have.
      * @param newRows    The number of rows the screen should have.
@@ -281,8 +280,20 @@ public final class TerminalBuffer {
                     shiftDownOfTopRow = actualShift;
                 }
             }
-            mScreenFirstRow += shiftDownOfTopRow;
-            mScreenFirstRow = (mScreenFirstRow < 0) ? (mScreenFirstRow + mTotalRows) : (mScreenFirstRow % mTotalRows);
+            if (altScreen && newTotalRows != mTotalRows) {
+                // Alternate screens have no transcript: reducing the capacity changes
+                // the ring modulus. Resolve retained rows in the OLD ring, including
+                // any rotation, before switching capacity. Keep wrap/style metadata.
+                TerminalRow[] retained = new TerminalRow[newTotalRows];
+                for (int i = 0; i < newRows; i++) {
+                    retained[i] = mLines[externalToInternalRow(shiftDownOfTopRow + i)];
+                }
+                mLines = retained;
+                mScreenFirstRow = 0;
+            } else {
+                mScreenFirstRow += shiftDownOfTopRow;
+                mScreenFirstRow = (mScreenFirstRow < 0) ? (mScreenFirstRow + mTotalRows) : (mScreenFirstRow % mTotalRows);
+            }
             mTotalRows = newTotalRows;
             mActiveTranscriptRows = altScreen ? 0 : Math.max(0, mActiveTranscriptRows + shiftDownOfTopRow);
             cursor[1] -= shiftDownOfTopRow;

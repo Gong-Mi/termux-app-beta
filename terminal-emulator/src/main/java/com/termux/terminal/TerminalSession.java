@@ -63,7 +63,9 @@ public final class TerminalSession extends TerminalOutput {
     private final TerminalSessionClientMainThreadWrapper mEmulatorClient;
 
     /** Sink that will receive immutable model frames once the parser worker is wired in. */
-    private TerminalFrameSink mFrameSink;
+    private volatile TerminalFrameSink mFrameSink;
+    /** Original consumer, not the generation-specific guarded route. Guarded by this. */
+    private TerminalFrameSink mFrameSinkOwner;
 
     /** Parser worker owning {@link #mEmulator} mutation. Not started yet. */
     private TerminalParserWorker mParserWorker;
@@ -189,6 +191,7 @@ public final class TerminalSession extends TerminalOutput {
                     if (delegate != null) delegate.onFrameConsumed(frame);
                 }
             };
+            mFrameSinkOwner = delegate;
             mFrameSink = route;
             worker = mParserWorker;
             if (worker != null) {
@@ -206,7 +209,7 @@ public final class TerminalSession extends TerminalOutput {
         }
         // Publish outside the session monitor: a view callback must never run under it.
         if (captureForAttach) {
-            TerminalModelFrame frame = attachFrame();
+            TerminalModelFrame frame = inactiveFrame(0);
             if (frame != null) route.publishFrame(frame);
         } else if (requestPublish) {
             worker.requestFramePublish();
@@ -218,10 +221,13 @@ public final class TerminalSession extends TerminalOutput {
      * session. The cache is keyed by the model revision, so a repeated attach of a finished
      * session replays the same immutable frame instead of allocating another snapshot.
      */
-    private TerminalModelFrame attachFrame() {
+    private TerminalModelFrame inactiveFrame(int requestedTopRow) {
         TerminalEmulator emulator = mEmulator;
         if (emulator == null) return null;
         synchronized (emulator) {
+            int topRow = Math.max(-emulator.getScreen().getActiveTranscriptRows(), Math.min(0, requestedTopRow));
+            // Do not evict the retained tail or consume the worker's dirty journal.
+            if (topRow != 0) return new TerminalModelFrame(emulator, topRow, null, 0);
             TerminalModelFrame cached = mStoppedAttachFrame;
             if (cached != null && cached.topRow == 0
                     && cached.screenRevision == emulator.getScreenRevision()
@@ -244,6 +250,11 @@ public final class TerminalSession extends TerminalOutput {
         if (worker != null) worker.onFrameConsumed(frame);
     }
 
+    /** A delayed teardown may only release the consumer that it installed. */
+    public synchronized void detachFrameSink(TerminalFrameSink owner) {
+        if (owner != null && owner == mFrameSinkOwner) detachFrameSink();
+    }
+
     /** Detach the current view route; future worker frames are not delivered to it.
      *
      * <p>The detached sink refuses eager snapshot capture: with no consumer, the worker
@@ -253,6 +264,7 @@ public final class TerminalSession extends TerminalOutput {
      * the new view sink (its mailbox is empty, so {@code shouldCaptureSnapshot()} is
      * true on the next publish and the pending dirty state produces a fresh frame). */
     public synchronized void detachFrameSink() {
+        mFrameSinkOwner = null;
         // No further snapshots are captured while detached; cached attached state
         // must not win over the live emulator in background-session getters.
         mLatestFrame = null;
@@ -277,6 +289,18 @@ public final class TerminalSession extends TerminalOutput {
         return worker == null ? new TerminalParserMetrics().snapshot() : worker.getMetricsSnapshot();
     }
 
+    // UI-thread request state belongs to the session, not one Activity. The last
+    // published frame can lag multiple resizes, including an A -> B -> A round trip.
+    private int mRequestedColumns, mRequestedRows, mRequestedCellWidth, mRequestedCellHeight;
+
+    public boolean isSizeRequested(int columns, int rows, int cellWidth, int cellHeight) {
+        if (mRequestedColumns == 0) {
+            return isEmulatorInitialized() && getScreenColumns() == columns && getScreenRows() == rows;
+        }
+        return mRequestedColumns == columns && mRequestedRows == rows
+            && mRequestedCellWidth == cellWidth && mRequestedCellHeight == cellHeight;
+    }
+
     /** Inform the attached pty of the new size and reflow or initialize the emulator. */
     public void updateSize(int columns, int rows, int cellWidthPixels, int cellHeightPixels) {
         if (mEmulator == null) {
@@ -291,6 +315,10 @@ public final class TerminalSession extends TerminalOutput {
             }
             mParserWorker.requestResize(columns, rows, cellWidthPixels, cellHeightPixels);
         }
+        mRequestedColumns = columns;
+        mRequestedRows = rows;
+        mRequestedCellWidth = cellWidthPixels;
+        mRequestedCellHeight = cellHeightPixels;
     }
 
     /** Last viewport top row handed to the parser worker, for main-thread dedupe. */
@@ -298,7 +326,19 @@ public final class TerminalSession extends TerminalOutput {
 
     /** Request a new immutable model frame for a transcript viewport change. */
     public void setViewport(int topRow) {
-        if (mParserWorker != null) {
+        TerminalParserWorker worker = mParserWorker;
+        if ((worker != null && worker.isStopped()) || mFailureCompleted.get()
+                || (worker == null && mProcessExited)) {
+            // No future parser command can service this request. Capture read-only
+            // history under the emulator lock, then deliver outside both monitors.
+            final TerminalFrameSink route;
+            synchronized (this) {
+                if (mFrameSinkOwner == null) return;
+                route = mFrameSink;
+            }
+            TerminalModelFrame frame = inactiveFrame(topRow);
+            if (frame != null && frame != mLatestFrame) route.publishFrame(frame);
+        } else if (worker != null) {
             // The view calls setViewport() on every onScreenUpdated() notification.
             // Without dedupe, an idle app re-enqueues a viewport command per
             // published frame, which publishes another frame, which notifies the
@@ -307,7 +347,7 @@ public final class TerminalSession extends TerminalOutput {
             // the view invalidates itself when it actually changes mTopRow.
             if (topRow == mLastViewportTopRow) return;
             mLastViewportTopRow = topRow;
-            mParserWorker.requestViewport(topRow);
+            worker.requestViewport(topRow);
         }
     }
 

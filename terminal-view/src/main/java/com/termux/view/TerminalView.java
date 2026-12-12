@@ -69,6 +69,10 @@ public final class TerminalView extends View {
     private TerminalRenderFrame mLastRenderedFrame;
     /** Latest-only mailbox from the parser worker to the render thread. */
     private TerminalRenderMailbox<TerminalModelFrame> mRenderMailbox;
+    private TerminalFrameSink mOwnedSink;
+    // Notification watermark, independent of onDraw: either can run first.
+    private long mLastNotifiedScreenRevision = Long.MIN_VALUE;
+    private boolean mLastAutoScrollDisabled;
     /** Rejects callbacks from a session that was detached while they were in flight. */
     private final TerminalRenderSessionGate mSessionGate = new TerminalRenderSessionGate();
     /** Most recently acquired model frame, reused for View-only projection changes. */
@@ -319,16 +323,23 @@ public final class TerminalView extends View {
 
 
 
+    /** A newer View may already be displaying the same session. */
+    public void releaseFrameSink() {
+        if (mTermSession == null || mOwnedSink == null) return;
+        mSessionGate.advance();
+        mTermSession.detachFrameSink(mOwnedSink);
+        mOwnedSink = null;
+    }
+
     /**
      * Attach a {@link TerminalSession} to this view.
      *
      * @param session The {@link TerminalSession} this view will be displaying.
      */
     public boolean attachSession(TerminalSession session) {
-        if (session == mTermSession) return false;
+        if (session == mTermSession && (session == null || mOwnedSink != null)) return false;
 
-        TerminalSession previousSession = mTermSession;
-        if (previousSession != null) previousSession.detachFrameSink();
+        releaseFrameSink();
 
         // Selection handles project View-local coordinates onto the attached session's
         // buffer; after a switch they would highlight arbitrary cells of the NEW session.
@@ -357,7 +368,9 @@ public final class TerminalView extends View {
 
         final TerminalRenderMailbox<TerminalModelFrame> mailbox = new TerminalRenderMailbox<>(mFrameMetrics);
         mRenderMailbox = mailbox;
-        session.setFrameSink(new TerminalFrameSink() {
+        mLastNotifiedScreenRevision = Long.MIN_VALUE;
+        mLastAutoScrollDisabled = false;
+        mOwnedSink = new TerminalFrameSink() {
             @Override
             public void publishFrame(TerminalModelFrame frame) {
                 if (!mSessionGate.isCurrent(sessionGeneration)) return;
@@ -376,7 +389,8 @@ public final class TerminalView extends View {
                 if (!mSessionGate.isCurrent(sessionGeneration)) return;
                 session.onFrameConsumed(frame);
             }
-        });
+        };
+        session.setFrameSink(mOwnedSink);
 
         updateSize();
 
@@ -563,6 +577,19 @@ public final class TerminalView extends View {
 
     public void onScreenUpdated(boolean skipScrolling) {
         if (mTermSession == null) return;
+
+        // Publishing a viewport or blinking the cursor also posts onTextChanged.
+        // Only a new content revision (or explicitly resuming auto-scroll) should
+        // pull a browsing user back to the tail. Coalesced callbacks must still
+        // see any real output even when a viewport publication arrived last.
+        TerminalModelFrame latest = mRenderMailbox != null ? mRenderMailbox.peek() : null;
+        if (latest == null) latest = mLastModelFrame;
+        if (latest != null) {
+            boolean resumed = mLastAutoScrollDisabled && !latest.autoScrollDisabled;
+            if (!resumed && latest.screenRevision == mLastNotifiedScreenRevision) skipScrolling = true;
+            mLastNotifiedScreenRevision = latest.screenRevision;
+            mLastAutoScrollDisabled = latest.autoScrollDisabled;
+        }
 
         final int oldTopRow = mTopRow;
         int rowsInHistory = mTermSession.getActiveTranscriptRows();
@@ -1149,11 +1176,13 @@ public final class TerminalView extends View {
         int newColumns = Math.max(4, (int) (viewWidth / mRenderer.mFontWidth));
         int newRows = Math.max(4, (viewHeight - mRenderer.mFontLineSpacingAndAscent) / mRenderer.mFontLineSpacing);
 
-        if (!mTermSession.isEmulatorInitialized() || (newColumns != mTermSession.getScreenColumns() || newRows != mTermSession.getScreenRows())) {
-            mTermSession.updateSize(newColumns, newRows, (int) mRenderer.getFontWidth(), mRenderer.getFontLineSpacing());
+        int cellWidth = (int) mRenderer.getFontWidth();
+        int cellHeight = mRenderer.getFontLineSpacing();
+        if (!mTermSession.isSizeRequested(newColumns, newRows, cellWidth, cellHeight)) {
+            mTermSession.updateSize(newColumns, newRows, cellWidth, cellHeight);
             mClient.onEmulatorSet();
 
-            mTopRow = 0;
+            if (mTopRow != 0) setTopRow(0);
             scrollTo(0, 0);
             invalidate();
         }
