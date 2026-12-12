@@ -52,7 +52,7 @@ printf 'repo=%s\nbranch=%s\nhead=%s\n' "$REPO" "$(git -C "$REPO" branch --show-c
 printf 'work_root=%s\nreceipt=%s\nrun_uid=%s\n' "$WORK_ROOT" "$RUN_DIR" "$HOST_UID"
 printf 'sdk=%s android_jar=%s ndk=%s app_process=%s\n' "$SDK_ROOT" "$ANDROID_JAR" "$NDK_ROOT" "$APP_PROCESS"
 
-if ! th_gradle :terminal-emulator:externalNativeBuildDebug :terminal-emulator:compileDebugJavaWithJavac >"$RUN_DIR/gradle.log" 2>&1; then
+if ! th_gradle ':terminal-emulator:buildNdkBuildDebug[arm64-v8a]' :terminal-emulator:compileDebugJavaWithJavac >"$RUN_DIR/gradle.log" 2>&1; then
     cat "$RUN_DIR/gradle.log"
     printf 'FAIL | Gradle compile | allowed offline tasks failed\n'
     exit 1
@@ -62,11 +62,11 @@ cat "$RUN_DIR/gradle.log"
 MODULE="$REPO/terminal-emulator"
 CLASSES="$MODULE/build/intermediates/javac/debug/compileDebugJavaWithJavac/classes"
 [[ -f "$CLASSES/com/termux/terminal/JNI.class" ]] || { printf 'FAIL | JNI.class missing\n'; exit 2; }
-LIB_SOURCE=""
-while IFS= read -r candidate; do LIB_SOURCE="$candidate"; done < <(
-    find "$MODULE/build/intermediates/cxx/Debug" -type f -path '*/arm64-v8a/libtermux.so' -print 2>/dev/null | sort
-)
-[[ -n "$LIB_SOURCE" && -f "$LIB_SOURCE" ]] || { printf 'FAIL | arm64-v8a libtermux.so missing\n'; exit 2; }
+shopt -s nullglob
+native_outputs=("$MODULE"/build/intermediates/cxx/Debug/*/obj/local/arm64-v8a/libtermux.so)
+shopt -u nullglob
+(( ${#native_outputs[@]} == 1 )) || { printf 'FAIL | missing or ambiguous Debug arm64-v8a library\n'; exit 2; }
+LIB_SOURCE="${native_outputs[0]}"
 
 mapfile -t PROBE_SOURCES < <(find "$HERE/src" -type f -name '*.java' -print | sort)
 [[ ${#PROBE_SOURCES[@]} -gt 0 ]] || { printf 'FAIL | probe Java source missing\n'; exit 2; }

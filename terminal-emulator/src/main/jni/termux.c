@@ -117,6 +117,35 @@ static int create_subprocess(JNIEnv* env,
     }
 }
 
+static void free_strings(char** strings) {
+    if (!strings) return;
+    for (char** p = strings; *p; ++p) free(*p);
+    free(strings);
+}
+
+// Make the partial vector safe to unwind even on allocation/conversion failure.
+static int copy_strings(JNIEnv* env, jobjectArray source, char*** out) {
+    jsize count = source ? (*env)->GetArrayLength(env, source) : 0;
+    if (!count) return 0;
+    char** strings = calloc((size_t) count + 1, sizeof(*strings));
+    if (!strings) return throw_runtime_exception(env, "Cannot allocate PTY argument vector");
+    *out = strings;
+    for (jsize i = 0; i < count; ++i) {
+        jstring value = (jstring) (*env)->GetObjectArrayElement(env, source, i);
+        if (!value) {
+            if ((*env)->ExceptionCheck(env)) return -1;
+            return throw_runtime_exception(env, "Null entry in PTY arguments or environment");
+        }
+        const char* bytes = (*env)->GetStringUTFChars(env, value, NULL);
+        if (!bytes) return -1;
+        strings[i] = strdup(bytes);
+        (*env)->ReleaseStringUTFChars(env, value, bytes);
+        (*env)->DeleteLocalRef(env, value);
+        if (!strings[i]) return throw_runtime_exception(env, "Cannot copy PTY argument");
+    }
+    return 0;
+}
+
 JNIEXPORT jint JNICALL Java_com_termux_terminal_JNI_createSubprocess(
         JNIEnv* env,
         jclass TERMUX_UNUSED(clazz),
@@ -130,57 +159,35 @@ JNIEXPORT jint JNICALL Java_com_termux_terminal_JNI_createSubprocess(
         jint cell_width,
         jint cell_height)
 {
-    jsize size = args ? (*env)->GetArrayLength(env, args) : 0;
+    // Reserve the PID result before opening a PTY. Once fork succeeds there must
+    // be no fallible allocation between it and the Java waiter's handoff.
+    if (!processIdArray || (*env)->GetArrayLength(env, processIdArray) < 1)
+        return throw_runtime_exception(env, "Missing process ID output");
+    if (!cmd || !cwd) return throw_runtime_exception(env, "Missing command or cwd");
     char** argv = NULL;
-    if (size > 0) {
-        argv = (char**) malloc((size + 1) * sizeof(char*));
-        if (!argv) return throw_runtime_exception(env, "Couldn't allocate argv array");
-        for (int i = 0; i < size; ++i) {
-            jstring arg_java_string = (jstring) (*env)->GetObjectArrayElement(env, args, i);
-            char const* arg_utf8 = (*env)->GetStringUTFChars(env, arg_java_string, NULL);
-            if (!arg_utf8) return throw_runtime_exception(env, "GetStringUTFChars() failed for argv");
-            argv[i] = strdup(arg_utf8);
-            (*env)->ReleaseStringUTFChars(env, arg_java_string, arg_utf8);
-        }
-        argv[size] = NULL;
-    }
-
-    size = envVars ? (*env)->GetArrayLength(env, envVars) : 0;
     char** envp = NULL;
-    if (size > 0) {
-        envp = (char**) malloc((size + 1) * sizeof(char *));
-        if (!envp) return throw_runtime_exception(env, "malloc() for envp array failed");
-        for (int i = 0; i < size; ++i) {
-            jstring env_java_string = (jstring) (*env)->GetObjectArrayElement(env, envVars, i);
-            char const* env_utf8 = (*env)->GetStringUTFChars(env, env_java_string, 0);
-            if (!env_utf8) return throw_runtime_exception(env, "GetStringUTFChars() failed for env");
-            envp[i] = strdup(env_utf8);
-            (*env)->ReleaseStringUTFChars(env, env_java_string, env_utf8);
-        }
-        envp[size] = NULL;
+    if (copy_strings(env, args, &argv) || copy_strings(env, envVars, &envp)) {
+        free_strings(argv);
+        free_strings(envp);
+        return -1;
     }
 
-    int procId = 0;
+    int procId = 0, ptm = -1;
     char const* cmd_cwd = (*env)->GetStringUTFChars(env, cwd, NULL);
-    char const* cmd_utf8 = (*env)->GetStringUTFChars(env, cmd, NULL);
-    int ptm = create_subprocess(env, cmd_utf8, cmd_cwd, argv, envp, &procId, rows, columns, cell_width, cell_height);
-    (*env)->ReleaseStringUTFChars(env, cmd, cmd_utf8);
-    (*env)->ReleaseStringUTFChars(env, cwd, cmd_cwd);
-
-    if (argv) {
-        for (char** tmp = argv; *tmp; ++tmp) free(*tmp);
-        free(argv);
+    char const* cmd_utf8 = cmd_cwd ? (*env)->GetStringUTFChars(env, cmd, NULL) : NULL;
+    // Unlike GetPrimitiveArrayCritical, ordinary array elements may be held
+    // across a blocking call and a JNI exception on the pre-fork error path.
+    jint* result = cmd_utf8 ? (*env)->GetIntArrayElements(env, processIdArray, NULL) : NULL;
+    if (result) {
+        ptm = create_subprocess(env, cmd_utf8, cmd_cwd, argv, envp, &procId, rows, columns, cell_width, cell_height);
+        result[0] = procId;
+        (*env)->ReleaseIntArrayElements(env, processIdArray, result, 0);
     }
-    if (envp) {
-        for (char** tmp = envp; *tmp; ++tmp) free(*tmp);
-        free(envp);
-    }
+    if (cmd_utf8) (*env)->ReleaseStringUTFChars(env, cmd, cmd_utf8);
+    if (cmd_cwd) (*env)->ReleaseStringUTFChars(env, cwd, cmd_cwd);
 
-    int* pProcId = (int*) (*env)->GetPrimitiveArrayCritical(env, processIdArray, NULL);
-    if (!pProcId) return throw_runtime_exception(env, "JNI call GetPrimitiveArrayCritical(processIdArray, &isCopy) failed");
-
-    *pProcId = procId;
-    (*env)->ReleasePrimitiveArrayCritical(env, processIdArray, pProcId, 0);
+    free_strings(argv);
+    free_strings(envp);
 
     return ptm;
 }

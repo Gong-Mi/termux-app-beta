@@ -29,6 +29,25 @@ public final class JniBehaviorHarness {
         HarnessReceipt.start("jni-behavior");
         int before = fdCount();
 
+        // Every malformed input must fail before PTY allocation/fork; do not
+        // dereference a missing result slot or a null element in a JNI vector.
+        for (int i = 0; i < 3; i++) {
+            int[] result = new int[i == 0 ? 0 : 1];
+            boolean rejected = false;
+            try {
+                int fd = JNI.createSubprocess("/system/bin/true", "/",
+                    i == 1 ? new String[]{"true", null} : new String[]{"true"},
+                    i == 2 ? new String[]{"TEST=value", null} : new String[0],
+                    result, 24, 80, 8, 16);
+                if (fd >= 0) JNI.close(fd);
+                if (result.length == 1 && result[0] > 0) JNI.waitFor(result[0]);
+            } catch (RuntimeException expected) {
+                rejected = (i == 0 ? "Missing process ID output" : "Null entry in PTY arguments or environment")
+                    .equals(expected.getMessage());
+            }
+            check(rejected && (result.length == 0 || result[0] == 0), "pre-fork rejection case=" + i);
+        }
+
         for (int i = 0; i < 10; i++) {
             String cwd = (i % 2 == 0) ? "/" : "/data/local/tmp";
             int[] pid = new int[1];

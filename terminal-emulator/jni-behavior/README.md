@@ -16,7 +16,7 @@ Runs on Android ART with `app_process` and the real `libtermux.so`. It exercises
 ./terminal-emulator/jni-behavior/run.sh
 ```
 
-`--preflight` prints each required path and its `OK`/`MISSING` status, plus the Android release/API and UID. It does not build. The full run uses only the offline Gradle tasks `:terminal-emulator:externalNativeBuildDebug` and `:terminal-emulator:compileDebugJavaWithJavac`, protected by the work-root `gradle.lock`.
+`--preflight` prints each required path and its `OK`/`MISSING` status, plus the Android release/API and UID. It does not build. The device run uses only the offline Gradle tasks `:terminal-emulator:buildNdkBuildDebug[arm64-v8a]` and `:terminal-emulator:compileDebugJavaWithJavac`, protected by the work-root `gradle.lock`. It also tests the pre-fork rejection of an empty PID slot and null entries in argv or envp.
 
 ## Requirements
 
