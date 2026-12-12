@@ -30,6 +30,7 @@ android {
 
     testOptions {
         unitTests.returnDefaultValues = true
+        unitTests.includeAndroidResources = true
     }
     tasks.withType(Test).configureEach {
         testLogging { showStandardStreams = true }
