@@ -40,6 +40,10 @@ public class TerminalViewportTransitionTest {
     public static class WindowSize {
         static final List<String> requests = new ArrayList<>();
         @Implementation protected static void __staticInitializer__() { }
+        @Implementation protected static int createSubprocess(String cmd, String cwd, String[] args, String[] env,
+                int[] pid, int rows, int cols, int cellWidth, int cellHeight) {
+            throw new IllegalStateException("synthetic spawn failure");
+        }
         @Implementation protected static void setPtyWindowSize(int fd, int rows, int cols, int w, int h) {
             requests.add(cols + "x" + rows);
         }
@@ -117,6 +121,34 @@ public class TerminalViewportTransitionTest {
             worker.stop();
             assertTrue(worker.awaitStopped(3000));
         }
+    }
+
+    @Test public void failedSpawnIsReportedBySessionNotThrownOutOfViewLayout() throws Exception {
+        TerminalView view = new TerminalView(RuntimeEnvironment.getApplication(), null);
+        int[] finished = {0};
+        TerminalSessionClient client = (TerminalSessionClient) Proxy.newProxyInstance(
+            TerminalSessionClient.class.getClassLoader(), new Class<?>[]{TerminalSessionClient.class},
+            (p, m, a) -> {
+                if (m.getName().equals("onSessionFinished")) finished[0]++;
+                return null;
+            });
+        TerminalSession session = new TerminalSession("/unused", "/", new String[0], new String[0], 100, client);
+        view.setTerminalViewClient((TerminalViewClient) Proxy.newProxyInstance(TerminalViewClient.class.getClassLoader(),
+            new Class<?>[]{TerminalViewClient.class}, (p, m, a) -> m.getReturnType() == boolean.class ? false : null));
+        view.setTextSize(18);
+        field(view.mRenderer, "mFontWidth").set(view.mRenderer, 8f);
+        field(view.mRenderer, "mFontLineSpacing").set(view.mRenderer, 16);
+        field(view.mRenderer, "mFontLineSpacingAndAscent").set(view.mRenderer, 4);
+        view.attachSession(session);
+        view.layout(0, 0, 480, 160);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertEquals("synthetic spawn failure", session.getFailureCause().getMessage());
+        assertEquals(1, finished[0]);
+        assertFalse(session.isRunning());
+        assertNull(session.getProcessExitStatus());
+        assertTrue(((TerminalParserWorker) field(session, "mParserWorker").get(session)).awaitStopped(3000));
+        view.onDraw(new Canvas(Bitmap.createBitmap(480, 160, Bitmap.Config.ARGB_8888)));
+        assertTrue(view.getCurrentRenderFrame().screen.getTranscriptText().contains("Session failed"));
     }
 
     @Test public void viewportCallbackMustNotUndoDragButRealOutputFollowsTail() throws Exception {

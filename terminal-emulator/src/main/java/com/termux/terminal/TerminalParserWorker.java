@@ -66,6 +66,8 @@ public final class TerminalParserWorker {
     private final Object mInputAdmissionLock = new Object();
     private int mPendingInputBytes;
     private int mPendingInputCommands;
+    /** Only the parser thread consumes the current command's single outbound credit. */
+    private Command mActiveInput;
     private final Thread mThread;
     private final AtomicBoolean mAppendScheduled = new AtomicBoolean(false);
     private final Object mViewportRequestLock = new Object();
@@ -210,8 +212,26 @@ public final class TerminalParserWorker {
     public InputAdmission requestPaste(String text) {
         int charCount = text == null ? 0 : text.length();
         long charge = (long) charCount * 3 + 16;
-        int boundedCharge = (int) Math.min(charge, MAX_PENDING_INPUT_BYTES + 1L);
-        return enqueueInput(Command.paste(text, boundedCharge));
+        if (charge > MAX_PENDING_INPUT_BYTES)
+            return mStopRequested.get() || mStopped ? InputAdmission.CLOSED : InputAdmission.OVERLOADED;
+        Command cmd = Command.paste(text, (int) charge);
+        if (mSession != null) {
+            // Paste normalization only removes bytes. Reserve both bracket markers:
+            // DECSET 2004 may change before this command reaches the parser. Count
+            // without allocating a second large buffer or taking the model lock.
+            int bytes = 12;
+            for (int i = 0; i < charCount; i++) {
+                char ch = text.charAt(i);
+                if (ch < 0x80) bytes++;
+                else if (ch < 0x800) bytes += 2;
+                else if (Character.isHighSurrogate(ch) && i + 1 < charCount && Character.isLowSurrogate(text.charAt(i + 1))) {
+                    bytes += 4;
+                    i++;
+                } else bytes += 3;
+            }
+            cmd.outputCredit = bytes;
+        }
+        return enqueueInput(cmd);
     }
 
     public InputAdmission requestSendMouseEvent(int button, int x, int y, boolean pressed) {
@@ -269,10 +289,35 @@ public final class TerminalParserWorker {
                 || mPendingInputCommands >= MAX_PENDING_INPUT_COMMANDS) {
                 return InputAdmission.OVERLOADED;
             }
+            if (mSession != null) {
+                // Raw input is already encoded. An SGR mouse report can include three
+                // signed integer fields; reserve enough for the final format as well.
+                if (cmd.type == MSG_WRITE) cmd.outputCredit = cmd.charge;
+                if (cmd.type == MSG_SEND_MOUSE_EVENT) cmd.outputCredit = 128;
+                TerminalOutboundQueue.OfferResult result = mSession.mTerminalToProcessIOQueue.reserve(cmd.outputCredit);
+                if (result == TerminalOutboundQueue.OfferResult.CLOSED) return InputAdmission.CLOSED;
+                if (result == TerminalOutboundQueue.OfferResult.FULL) return InputAdmission.OVERLOADED;
+            }
             mPendingInputBytes += cmd.charge;
             mPendingInputCommands++;
             mCommandQueue.add(cmd);
             return InputAdmission.ACCEPTED;
+        }
+    }
+
+    /** Called synchronously by the emulator. Replies to PTY output have no user credit. */
+    TerminalOutboundQueue.OfferResult offerOutput(byte[] data, int offset, int count) {
+        TerminalOutboundQueue writer = mSession.mTerminalToProcessIOQueue;
+        if (mActiveInput == null) return writer.offer(data, offset, count);
+        int credit = mActiveInput.outputCredit;
+        mActiveInput.outputCredit = 0;
+        return writer.commit(credit, data, offset, count);
+    }
+
+    private void cancelOutput(Command cmd) {
+        if (cmd.outputCredit > 0) {
+            mSession.mTerminalToProcessIOQueue.cancel(cmd.outputCredit);
+            cmd.outputCredit = 0;
         }
     }
 
@@ -288,6 +333,7 @@ public final class TerminalParserWorker {
     private void dropPendingCommandsLocked() {
         Command dropped;
         while ((dropped = mCommandQueue.poll()) != null) {
+            cancelOutput(dropped);
             releaseInputChargeLocked(dropped.charge);
         }
     }
@@ -349,6 +395,7 @@ public final class TerminalParserWorker {
     private void processCommand(Command cmd) {
         try {
             synchronized (mEmulator) {
+                if (cmd.outputCredit > 0) mActiveInput = cmd;
                 switch (cmd.type) {
                     case MSG_APPEND:
                         mMetrics.recordAppendCommand();
@@ -380,6 +427,7 @@ public final class TerminalParserWorker {
                     case MSG_PASTE:
                         mMetrics.recordControlCommand();
                         mEmulator.paste(cmd.text);
+                        mActiveInput = null;
                         publishFrame();
                         break;
                     case MSG_WRITE:
@@ -391,6 +439,7 @@ public final class TerminalParserWorker {
                     case MSG_SEND_MOUSE_EVENT:
                         mMetrics.recordControlCommand();
                         mEmulator.sendMouseEvent(cmd.mouseButton, cmd.mouseColumn, cmd.mouseRow, cmd.mousePressed);
+                        mActiveInput = null;
                         publishFrame();
                         break;
                     case MSG_CLEAR_SCROLL_COUNTER:
@@ -442,6 +491,8 @@ public final class TerminalParserWorker {
                 }
             }
         } finally {
+            mActiveInput = null;
+            cancelOutput(cmd);
             releaseInputCharge(cmd.charge);
         }
     }
@@ -577,6 +628,8 @@ public final class TerminalParserWorker {
         final byte[] data;
         /** Pending-input budget held by this command, released when it finishes. */
         final int charge;
+        /** Transferred from input admission to the worker through the command queue. */
+        int outputCredit;
         final int mouseButton, mouseColumn, mouseRow;
         final boolean mousePressed;
         final boolean enabled;

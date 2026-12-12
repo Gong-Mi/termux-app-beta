@@ -120,7 +120,7 @@ printf 'ART_APP_PROCESS_EXIT=%s\n' "$ART_RC"
 [[ -f "$RUN_DIR/probe.receipt" ]] || { printf 'ART_STARTUP_FAILURE | probe receipt missing after canary passed\n'; exit 1; }
 cat "$RUN_DIR/probe.receipt"
 if [[ "$NEGATIVE_CONTROL" -eq 0 ]]; then
-    if [[ "$ART_RC" -ne 0 ]] || ! grep -Fq 'SESSION_ART_BEHAVIOR_PASS proofs=' "$RUN_DIR/probe.receipt" || \
+    if [[ "$ART_RC" -ne 0 ]] || ! grep -Fxq 'SESSION_ART_BEHAVIOR_PASS proofs=10 failures=0' "$RUN_DIR/probe.receipt" || \
        grep -q 'SESSION_ART_BEHAVIOR_FAIL' "$RUN_DIR/probe.receipt"; then
         printf 'FAIL | session ART receipt | missing PASS or nonzero exit\n'
         exit 1
@@ -128,8 +128,8 @@ if [[ "$NEGATIVE_CONTROL" -eq 0 ]]; then
     printf 'SESSION_ART_BEHAVIOR_RUN_PASS\n'
     exit 0
 fi
-if [[ "$ART_RC" -eq 0 ]] || ! grep -Fq 'FAIL | screen ASCII+CJK cell positions' "$RUN_DIR/probe.receipt" || \
-   ! grep -Fq 'SESSION_ART_BEHAVIOR_FAIL' "$RUN_DIR/probe.receipt"; then
+if [[ "$ART_RC" -ne 1 ]] || ! grep -Fq 'FAIL | screen ASCII+CJK cell positions' "$RUN_DIR/probe.receipt" || \
+   ! grep -Fxq 'SESSION_ART_BEHAVIOR_FAIL proofs=10 failures=1' "$RUN_DIR/probe.receipt"; then
     printf 'FAIL | negative control receipt | expected screen assertion failure not observed\n'
     exit 1
 fi

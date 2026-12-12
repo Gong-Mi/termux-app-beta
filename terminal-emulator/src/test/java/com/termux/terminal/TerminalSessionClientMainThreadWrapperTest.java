@@ -138,6 +138,7 @@ public class TerminalSessionClientMainThreadWrapperTest extends TestCase {
         public void onPasteTextFromClipboard(TerminalSession session) { record("paste"); }
         @Override
         public void onBell(TerminalSession session) { record("bell"); }
+        @Override public void onInputRejected(TerminalSession session) { record("rejected"); }
         @Override
         public void onColorsChanged(TerminalSession session) { record("colors"); }
         @Override
@@ -270,6 +271,19 @@ public class TerminalSessionClientMainThreadWrapperTest extends TestCase {
         assertEvents(a);
         assertEquals(0, a.finishedCount);
         assertEquals(1, b.finishedCount);
+    }
+
+    public void testRejectionBurstPostsOnceToTheCurrentClient() {
+        TestDispatcher dispatcher = new TestDispatcher();
+        RoutingClient old = new RoutingClient(), current = new RoutingClient();
+        TerminalSessionClientMainThreadWrapper wrapper = new TerminalSessionClientMainThreadWrapper(old, dispatcher);
+        dispatcher.currentThread = new Thread("Other");
+        for (int i = 0; i < 100; i++) wrapper.onInputRejected(null);
+        assertEquals(1, dispatcher.queue.size());
+        wrapper.updateClient(current);
+        dispatcher.runAll();
+        assertEvents(old);
+        assertEvents(current, "rejected");
     }
 
     /** Logging and synchronous queries must observe the latest client immediately, without posting. */

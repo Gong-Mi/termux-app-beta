@@ -61,6 +61,7 @@ public final class SessionArtBehaviorProbe {
                 @Override public void run() {
                     try {
                         runProbe(session, client, results, ptmxBefore, negativeControl);
+                        probeStartupRollback(cwd, results, ptmxBefore);
                     } catch (Throwable failure) {
                         results.proof("probe coordinator", false, failure.getClass().getName() + ": " + safeMessage(failure));
                     } finally {
@@ -102,6 +103,44 @@ public final class SessionArtBehaviorProbe {
         }
     }
 
+    /** Fault after native fork, before dup. Only the probe's own timed child is used. */
+    private static void probeStartupRollback(File cwd, Results results, int before) throws Exception {
+        Client client = new Client();
+        client.startupFault = new IllegalStateException("deliberate PID callback fault");
+        AtomicReference<TerminalSession> created = new AtomicReference<>();
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+        java.util.concurrent.CountDownLatch started = new java.util.concurrent.CountDownLatch(1);
+        new Handler(Looper.getMainLooper()).post(() -> {
+            try {
+                TerminalSession failed = new TerminalSession("/system/bin/sh", cwd.getAbsolutePath(),
+                    new String[]{"sh", "-c", "read -t 3 unused; exit 17"}, new String[0], 32, client);
+                created.set(failed);
+                failed.updateSize(COLUMNS, ROWS, CELL_WIDTH, CELL_HEIGHT);
+            } catch (Throwable error) {
+                thrown.set(error);
+            } finally {
+                started.countDown();
+            }
+        });
+        if (!started.await(5, java.util.concurrent.TimeUnit.SECONDS) || created.get() == null)
+            throw new AssertionError("startup coordinator did not return", thrown.get());
+        TerminalSession failed = created.get();
+        boolean completed = waitUntil(() -> client.finishedCallbackCount.get() > 0, 5000);
+        Field parser = TerminalSession.class.getDeclaredField("mParserWorker");
+        parser.setAccessible(true);
+        boolean stopped = ((TerminalParserWorker) parser.get(failed)).awaitStopped(3000);
+        int pid = client.shellPid.get();
+        boolean gone = pid > 0 && !new File("/proc/" + pid).exists();
+        int after = countPtMxDescriptors();
+        boolean reaped = failed.getProcessExitStatus() != null && failed.getPid() == -1 && gone;
+        results.proof("startup rollback after native fork", completed && stopped && reaped &&
+            failed.getFailureCause() == client.startupFault && thrown.get() == client.startupFault &&
+            client.finishedCallbackCount.get() == 1 && client.finishedSession.get() == failed &&
+            after == before && terminalMasterFd(failed) == -1,
+            "child=" + pid + " exit=" + failed.getProcessExitStatus() + " gone=" + gone +
+            " callbacks=" + client.finishedCallbackCount.get() + " stopped=" + stopped + " ptmx=" + after);
+    }
+
     private static void runProbe(final TerminalSession session, final Client client, Results results,
                                  final int ptmxBefore, final boolean negativeControl) throws Exception {
         boolean opened = waitUntil(new Condition() {
@@ -124,6 +163,10 @@ public final class SessionArtBehaviorProbe {
             (negativeControl ? "" : "echo 'ASCII_OK|中文'; ") +
             "printf '\\033[2;1H\\033[31mR\\033[7mI\\033[0m'; " +
             "printf '\\033[3;6H'; printf 'C'; printf '\\033[2C'; read -r _\n";
+        char[] oversized = new char[350000];
+        java.util.Arrays.fill(oversized, '中');
+        int pidBeforePaste = session.getPid();
+        session.paste(new String(oversized));
         session.write(command.getBytes(StandardCharsets.UTF_8), 0, command.getBytes(StandardCharsets.UTF_8).length);
 
         boolean screenReady = waitUntil(new Condition() {
@@ -142,6 +185,11 @@ public final class SessionArtBehaviorProbe {
 
         TerminalParserMetrics.Snapshot metrics = session.getParserMetricsSnapshot();
         Observation screen = observe(session);
+        boolean notified = waitUntil(() -> client.rejections.get() == 1, 3000);
+        results.proof("oversize CJK rejected, subsequent input accepted", notified && screenReady &&
+            session.isRunning() && session.getPid() == pidBeforePaste && session.getFailureCause() == null &&
+            client.rejectedPaste.get() == 1, "chars=" + oversized.length + " pid=" + session.getPid() +
+            " warnings=" + client.rejectedPaste.get() + " main_callbacks=" + client.rejections.get());
         boolean pipeline = screenReady && metrics.inputBytes > 0 && metrics.appendCommands > 0 &&
             metrics.stepEscapeBytes > 0 && metrics.stepCsiBytes > 0 && metrics.stepSgrSequences > 0;
         results.proof("PTY reader, parser worker, and emulator", pipeline,
@@ -383,6 +431,8 @@ public final class SessionArtBehaviorProbe {
 
     private static final class Client implements TerminalSessionClient {
         final AtomicInteger shellPid = new AtomicInteger(-1);
+        volatile RuntimeException startupFault;
+        final AtomicInteger rejections = new AtomicInteger(), rejectedPaste = new AtomicInteger();
         final AtomicInteger finishedCallbackCount = new AtomicInteger();
         final AtomicReference<TerminalSession> finishedSession = new AtomicReference<>();
         final AtomicReference<String> firstError = new AtomicReference<>();
@@ -398,10 +448,18 @@ public final class SessionArtBehaviorProbe {
         @Override public void onBell(TerminalSession session) { }
         @Override public void onColorsChanged(TerminalSession session) { }
         @Override public void onTerminalCursorStateChange(boolean state) { }
-        @Override public void setTerminalShellPid(TerminalSession session, int pid) { shellPid.set(pid); }
+        @Override public void setTerminalShellPid(TerminalSession session, int pid) {
+            shellPid.set(pid);
+            if (startupFault != null) throw startupFault;
+        }
+        @Override public void onInputRejected(TerminalSession session) {
+            if (Looper.myLooper() == Looper.getMainLooper()) rejections.incrementAndGet();
+        }
         @Override public Integer getTerminalCursorStyle() { return null; }
         @Override public void logError(String tag, String message) { firstError.compareAndSet(null, tag + ": " + message); }
-        @Override public void logWarn(String tag, String message) { }
+        @Override public void logWarn(String tag, String message) {
+            if (message.contains("paste") && message.contains("OVERLOADED")) rejectedPaste.incrementAndGet();
+        }
         @Override public void logInfo(String tag, String message) { }
         @Override public void logDebug(String tag, String message) { }
         @Override public void logVerbose(String tag, String message) { }

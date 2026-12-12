@@ -12,6 +12,9 @@ public interface TerminalSessionClient {
 
     void onTextChanged(@NonNull TerminalSession changedSession);
 
+    /** The input did not enter the queue. Never include user text in this callback. */
+    default void onInputRejected(@NonNull TerminalSession session) { }
+
     void onTitleChanged(@NonNull TerminalSession changedSession);
 
     void onSessionFinished(@NonNull TerminalSession finishedSession);

@@ -12,6 +12,8 @@ it is not an all-ABI release build. Use an isolated tree when changing NDKs.
 - The PTY master's live `/proc/self/fdinfo` flags contain `O_NONBLOCK`, with three PTMX descriptors while the session is live.
 - Shell output crosses the production PTY reader, `ByteQueue`, `TerminalParserWorker`, and emulator; parser counters and screen cells agree.
 - `ASCII_OK|中文` appears at the expected cells, including the two-column CJK character.
+- A 350000-character CJK paste fits the parser budget but exceeds the outbound limit. The same shell must receive the next command; observe a warning and a main-thread rejection callback.
+- A second private child triggers a deliberate PID callback fault after fork. Check the original exception, exit status, disappearance of the child, single completion, parser join and restored PTMX descriptor count. Duplicate/flag/worker launch faults are separate JVM tests.
 - SGR foreground/inverse state and CSI cursor movement are decoded correctly.
 - `exit 3` produces the real wait status and exactly one finish callback; `updateSize()` after completion is safe and does not change geometry.
 - PTMX descriptors return to their pre-session baseline after cleanup.
@@ -38,6 +40,7 @@ The runner invokes only the offline Gradle compilation tasks `:terminal-emulator
 
 ```text
 PASS | PTY and nonblocking read path | ... O_NONBLOCK=true ...
+PASS | oversize CJK rejected, subsequent input accepted | ...
 PASS | PTY reader, parser worker, and emulator | ...
 PASS | screen ASCII+CJK cell positions | ... 中 at column 9 width=2 ...
 PASS | SGR foreground and inverse cell style | ...
@@ -45,7 +48,8 @@ PASS | CSI cursor movement | ...
 PASS | exit status and finish callback | ... exit=3 ...
 PASS | updateSize after session end | ... unchanged geometry=48x8->48x8
 PASS | PTMX descriptor baseline | ... baseline_restored=true
-SESSION_ART_BEHAVIOR_PASS proofs=8 failures=0
+PASS | startup rollback after native fork | ...
+SESSION_ART_BEHAVIOR_PASS proofs=10 failures=0
 ```
 
 The canary and probe each write a result receipt before the runner accepts a result. The ART subprocess uses an exclusive `ANDROID_DATA`/dalvik-cache, `TMPDIR`, and `java.io.tmpdir`, with `LD_PRELOAD` removed from its environment.

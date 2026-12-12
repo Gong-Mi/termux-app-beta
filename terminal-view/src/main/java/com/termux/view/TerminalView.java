@@ -1178,8 +1178,18 @@ public final class TerminalView extends View {
 
         int cellWidth = (int) mRenderer.getFontWidth();
         int cellHeight = mRenderer.getFontLineSpacing();
-        if (!mTermSession.isSizeRequested(newColumns, newRows, cellWidth, cellHeight)) {
-            mTermSession.updateSize(newColumns, newRows, cellWidth, cellHeight);
+        TerminalSession target = mTermSession;
+        if (!target.isSizeRequested(newColumns, newRows, cellWidth, cellHeight)) {
+            try {
+                target.updateSize(newColumns, newRows, cellWidth, cellHeight);
+            } catch (RuntimeException error) {
+                // A failed start already owns teardown, a failed-session frame and
+                // notification. Do not crash layout, or hide unrelated resize errors.
+                if (target.getFailureCause() != error) throw error;
+                invalidate();
+                return;
+            }
+            if (target != mTermSession) return;
             mClient.onEmulatorSet();
 
             if (mTopRow != 0) setTopRow(0);

@@ -50,7 +50,7 @@ public final class TerminalSession extends TerminalOutput {
     /**
      * A queue written to from the parser worker thread due to user interaction, and read by another thread which
      * forwards by writing to the {@link #mTerminalFileDescriptor}. Admission never waits for the PTY writer:
-     * an over-capacity chunk is reported so the session can fail explicitly instead of truncating input.
+     * a transport-side refusal fails explicitly so accepted input is not silently truncated.
      */
     final TerminalOutboundQueue mTerminalToProcessIOQueue = new TerminalOutboundQueue();
     /** Buffer to write translate code points into utf8 before writing to mTerminalToProcessIOQueue */
@@ -375,145 +375,198 @@ public final class TerminalSession extends TerminalOutput {
         mPtyGate.reopen();
         mEmulator = new TerminalEmulator(this, columns, rows, cellWidthPixels, cellHeightPixels, mTranscriptRows, mEmulatorClient);
         mParserWorker = new TerminalParserWorker(mEmulator, mProcessToTerminalIOQueue, mFrameSink, mEmulatorClient, this, 64 * 1024, 32 * 1024);
-        mParserWorker.start();
 
-        int[] processId = new int[1];
-        mTerminalFileDescriptor = JNI.createSubprocess(mShellPath, mCwd, mArgs, mEnv, processId, rows, columns, cellWidthPixels, cellHeightPixels);
-        mShellPid = processId[0];
-        mClient.setTerminalShellPid(this, mShellPid);
+        PtyStartupTransaction.start(new PtyStartupTransaction.Operations() {
+            @Override
+            public void startParser() {
+                mParserWorker.start();
+            }
 
-        // Keep the subprocess' original master FD owned by this session for
-        // ioctl() and the single final JNI.close().  Each worker thread gets its
-        // own duplicated descriptor: each dup gets its own close ownership, so
-        // sharing the raw FD would create multiple close owners and make a late
-        // close vulnerable to fd-number reuse.
-        final FileDescriptor terminalFileDescriptorWrapped = wrapFileDescriptor(mTerminalFileDescriptor, mClient);
-        FileDescriptor inputFileDescriptor = null;
-        FileDescriptor outputFileDescriptor = null;
-        try {
-            inputFileDescriptor = Os.dup(terminalFileDescriptorWrapped);
-            outputFileDescriptor = Os.dup(terminalFileDescriptorWrapped);
-        } catch (ErrnoException e) {
-            // If the second dup fails, the first duplicate is already a Java
-            // stream candidate and must be closed before releasing the raw
-            // master FD. Otherwise initialization failure leaks one PTY fd.
-            if (inputFileDescriptor != null) {
+            @Override
+            public int createSubprocess(int[] processId) {
+                return JNI.createSubprocess(mShellPath, mCwd, mArgs, mEnv, processId,
+                    rows, columns, cellWidthPixels, cellHeightPixels);
+            }
+
+            @Override
+            public void recordChild(int processId, int masterFd) {
+                synchronized (TerminalSession.this) {
+                    mShellPid = processId;
+                    if (masterFd >= 0) mTerminalFileDescriptor = masterFd;
+                }
+            }
+
+            @Override
+            public void notifyChildStarted(int processId) {
+                mClient.setTerminalShellPid(TerminalSession.this, processId);
+            }
+
+            @Override
+            public FileDescriptor wrapMaster(int masterFd) {
+                return wrapFileDescriptor(masterFd, mClient);
+            }
+
+            @Override
+            public FileDescriptor duplicate(FileDescriptor fd) {
                 try {
-                    Os.close(inputFileDescriptor);
+                    return Os.dup(fd);
+                } catch (ErrnoException e) {
+                    throw new IllegalStateException("Failed to duplicate terminal pty descriptor", e);
+                }
+            }
+
+            @Override
+            public void configureNonblocking(FileDescriptor fd) {
+                try {
+                    // O_NONBLOCK is shared with the raw master; the master is used
+                    // only for ioctl() and the nonblocking final close.
+                    Os.fcntlInt(fd, OsConstants.F_SETFL,
+                        Os.fcntlInt(fd, OsConstants.F_GETFL, 0) | OsConstants.O_NONBLOCK);
+                } catch (ErrnoException e) {
+                    throw new IllegalStateException("Failed to configure nonblocking terminal pty descriptors", e);
+                }
+            }
+
+            @Override
+            public void registerStreams(FileDescriptor input, FileDescriptor output) {
+                // The gate owns both duplicates before either worker can enter I/O.
+                mPtyGate.register(input, output);
+            }
+
+            @Override
+            public Runnable inputReader(final FileDescriptor inputDescriptor, int processId) {
+                return new Runnable() {
+                    @Override
+                    public void run() {
+                        final byte[] buffer = new byte[4096];
+                        try {
+                            while (true) {
+                                if (mProcessReaderStopRequested) return;
+                                int read = readPtyNonblocking(inputDescriptor, buffer);
+                                if (read <= 0) return;
+                                if (mProcessReaderStopRequested) return;
+                                if (!mProcessToTerminalIOQueue.write(buffer, 0, read)) return;
+                                mParserWorker.requestAppend();
+                            }
+                        } finally {
+                            mMainThreadHandler.sendEmptyMessage(MSG_PROCESS_READER_FINISHED);
+                        }
+                    }
+                };
+            }
+
+            @Override
+            public Runnable outputWriter(final FileDescriptor outputDescriptor, int processId) {
+                return new Runnable() {
+                    @Override
+                    public void run() {
+                        final byte[] buffer = new byte[4096];
+                        try {
+                            while (true) {
+                                int bytesToWrite = mTerminalToProcessIOQueue.read(buffer, true);
+                                if (bytesToWrite == -1) return;
+                                if (!writePtyNonblocking(outputDescriptor, buffer, bytesToWrite)) return;
+                            }
+                        } catch (RuntimeException writeError) {
+                            // A close or previously reported failure must not be
+                            // misreported as a fresh transport failure.
+                            if (!mProcessExited && !mFailureRequested.get()) onParserWorkerFailure(writeError);
+                        }
+                    }
+                };
+            }
+
+            @Override
+            public void closeUnregistered(FileDescriptor fd) {
+                try {
+                    Os.close(fd);
                 } catch (ErrnoException ignored) {
-                    // Best effort while unwinding initialization.
+                    // Best effort while rolling back an unregistered duplicate.
                 }
             }
-            if (outputFileDescriptor != null) {
-                try {
-                    Os.close(outputFileDescriptor);
-                } catch (ErrnoException ignored) {
-                    // Best effort while unwinding initialization.
+
+            @Override
+            public void closeMaster(int masterFd) {
+                JNI.close(masterFd);
+            }
+
+            @Override
+            public int waitForExit(int processId) {
+                return JNI.waitForExit(processId);
+            }
+
+            @Override
+            public void processExitObserved(int processId, int status) {
+                synchronized (TerminalSession.this) {
+                    // WNOWAIT reserves the PID; this lock also serializes the
+                    // signal syscall with revocation of kill authority.
+                    mProcessExitStatus = status;
+                    mProcessExited = true;
                 }
             }
-            JNI.close(mTerminalFileDescriptor);
-            throw new IllegalStateException("Failed to duplicate terminal pty descriptor", e);
+
+            @Override
+            public int waitFor(int processId) {
+                return JNI.waitFor(processId);
+            }
+
+            @Override
+            public void processReaped(int processId, int status) {
+                synchronized (TerminalSession.this) {
+                    mProcessExitStatus = status;
+                    mProcessReaped = true;
+                }
+                mMainThreadHandler.sendMessage(mMainThreadHandler.obtainMessage(MSG_PROCESS_EXITED, status));
+            }
+
+            @Override
+            public void waitFailed(int processId, Throwable waitError) {
+                TerminalFailureUtils.rethrowFatal(waitError);
+                synchronized (TerminalSession.this) { mProcessOwnershipLost = true; }
+                TerminalFailureUtils.log(mClient, LOG_TAG, "Lost child wait ownership", waitError);
+                // Do not signal a numeric PID after losing its wait/ownership proof.
+                onParserWorkerFailure(waitError);
+                completeFailedSession();
+            }
+
+            @Override
+            public void startupFailed(Throwable error, int processId) {
+                failPtyInitialization(error, processId);
+            }
+        }, new PtyStartupTransaction.ThreadLauncher());
+    }
+
+    /** Roll back startup without waiting for the background child waiter. */
+    private void failPtyInitialization(Throwable cause, int processId) {
+        final boolean firstFailure;
+        synchronized (this) {
+            firstFailure = !mFailureRequested.get();
+            if (firstFailure) {
+                mFailureCause = cause;
+                mFailureRequested.set(true);
+            }
         }
-        final FileDescriptor inputDescriptor = inputFileDescriptor;
-        final FileDescriptor outputDescriptor = outputFileDescriptor;
+        mProcessReaderStopRequested = true;
+        mTerminalToProcessIOQueue.close();
+        mProcessToTerminalIOQueue.close();
+        TerminalParserWorker worker = mParserWorker;
+        if (worker != null) worker.abort();
+
+        // Signalling is a bounded syscall; process exit/reap remains owned by the
+        // waiter thread started before spawn and is never awaited on this caller.
+        if (processId > 0 && !mProcessExited && !mProcessOwnershipLost) finishIfRunning();
         try {
-            // Both worker loops below use nonblocking I/O with bounded poll() waits
-            // and re-check the close flag: a blocking write()/read() on a full PTY
-            // master cannot be interrupted by close() (the in-flight syscall
-            // survives the fd close), which used to leave TermSessionOutputWriter
-            // stuck in FileOutputStream.write after closePtyStreams().
-            // O_NONBLOCK is a file-status flag shared by the whole open file
-            // description (raw master included); the raw master is only used for
-            // TIOCSWINSZ and the final JNI.close(), which do not block.
-            Os.fcntlInt(inputDescriptor, OsConstants.F_SETFL,
-                Os.fcntlInt(inputDescriptor, OsConstants.F_GETFL, 0) | OsConstants.O_NONBLOCK);
-            Os.fcntlInt(outputDescriptor, OsConstants.F_SETFL,
-                Os.fcntlInt(outputDescriptor, OsConstants.F_GETFL, 0) | OsConstants.O_NONBLOCK);
-        } catch (ErrnoException e) {
-            try {
-                Os.close(inputDescriptor);
-            } catch (ErrnoException ignored) {
-                // Best effort while unwinding initialization.
+            closePtyStreams();
+        } finally {
+            final int descriptor;
+            synchronized (this) {
+                descriptor = mTerminalFileDescriptor;
+                mTerminalFileDescriptor = -1;
             }
-            try {
-                Os.close(outputDescriptor);
-            } catch (ErrnoException ignored) {
-                // Best effort while unwinding initialization.
-            }
-            JNI.close(mTerminalFileDescriptor);
-            throw new IllegalStateException("Failed to configure nonblocking terminal pty descriptors", e);
+            if (descriptor >= 0) JNI.close(descriptor);
         }
-        mPtyGate.register(inputDescriptor, outputDescriptor);
-
-        new Thread("TermSessionInputReader[pid=" + mShellPid + "]") {
-            @Override
-            public void run() {
-                final byte[] buffer = new byte[4096];
-                try {
-                    while (true) {
-                        if (mProcessReaderStopRequested) return;
-                        int read = readPtyNonblocking(inputDescriptor, buffer);
-                        if (read <= 0) return;
-                        if (mProcessReaderStopRequested) return;
-                        if (!mProcessToTerminalIOQueue.write(buffer, 0, read)) return;
-                        mParserWorker.requestAppend();
-                    }
-                } finally {
-                    mMainThreadHandler.sendEmptyMessage(MSG_PROCESS_READER_FINISHED);
-                }
-            }
-        }.start();
-
-        new Thread("TermSessionOutputWriter[pid=" + mShellPid + "]") {
-            @Override
-            public void run() {
-                final byte[] buffer = new byte[4096];
-                try {
-                    while (true) {
-                        int bytesToWrite = mTerminalToProcessIOQueue.read(buffer, true);
-                        if (bytesToWrite == -1) return;
-                        if (!writePtyNonblocking(outputDescriptor, buffer, bytesToWrite)) return;
-                    }
-                } catch (RuntimeException writeError) {
-                    // A PTY write failure is a transport failure while the session
-                    // still owns a live child. A close driven by process exit or an
-                    // already-recorded failure must not be misreported as a new one.
-                    if (!mProcessExited && !mFailureRequested.get()) {
-                        onParserWorkerFailure(writeError);
-                    }
-                }
-            }
-        }.start();
-
-        final int watchedPid = mShellPid;
-        new Thread("TermSessionWaiter[pid=" + watchedPid + "]") {
-            @Override
-            public void run() {
-                try {
-                    int observedExit = JNI.waitForExit(watchedPid);
-                    synchronized (TerminalSession.this) {
-                        // WNOWAIT still reserves the PID here. This lock also covers
-                        // the signal syscall, so no admitted kill can outlive revocation.
-                        mProcessExitStatus = observedExit;
-                        mProcessExited = true;
-                    }
-                    int processExitCode = JNI.waitFor(watchedPid);
-                    synchronized (TerminalSession.this) {
-                        mProcessExitStatus = processExitCode;
-                        mProcessReaped = true;
-                    }
-                    mMainThreadHandler.sendMessage(mMainThreadHandler.obtainMessage(MSG_PROCESS_EXITED, processExitCode));
-                } catch (Throwable waitError) {
-                    TerminalFailureUtils.rethrowFatal(waitError);
-                    synchronized (TerminalSession.this) { mProcessOwnershipLost = true; }
-                    TerminalFailureUtils.log(mClient, LOG_TAG, "Lost child wait ownership", waitError);
-                    // Do not signal a numeric PID after losing its wait/ownership proof.
-                    onParserWorkerFailure(waitError);
-                    completeFailedSession();
-                }
-            }
-        }.start();
-
+        if (firstFailure) TerminalFailureUtils.log(mClient, LOG_TAG, "Terminal PTY initialization failed", cause);
+        if (getPid() <= 0) completeFailedSession();
     }
 
     /**
@@ -524,7 +577,9 @@ public final class TerminalSession extends TerminalOutput {
      * with paste/mouse commands and parsed on the worker thread. The parser
      * worker's own writes (paste chunks, protocol replies) are admitted straight
      * to the bounded outbound queue at that exact command position. Neither path
-     * waits for the PTY writer; overload becomes an explicit session failure.</p>
+     * waits for the PTY writer. Caller input refused at admission is reported
+     * explicitly without terminating the session; transport failure after input
+     * has been accepted keeps the existing fail-session behavior.</p>
      */
     @Override
     public void write(byte[] data, int offset, int count) {
@@ -538,9 +593,9 @@ public final class TerminalSession extends TerminalOutput {
             if (mFailureRequested.get() || mProcessExited) return;
             // offer() copies synchronously before returning, so the parser-owned
             // buffer is safe to hand over without an extra copy here.
-            TerminalOutboundQueue.OfferResult offered = mTerminalToProcessIOQueue.offer(data, offset, count);
+            TerminalOutboundQueue.OfferResult offered = worker.offerOutput(data, offset, count);
             if (offered != TerminalOutboundQueue.OfferResult.ACCEPTED)
-                failInputOverflow("parser output queue (" + offered + ")", count);
+                failOutboundTransport("parser output queue (" + offered + ")", count);
             return;
         }
 
@@ -548,18 +603,34 @@ public final class TerminalSession extends TerminalOutput {
         if (worker == null) return;
         TerminalParserWorker.InputAdmission admission = worker.requestWrite(data, offset, count);
         if (admission != TerminalParserWorker.InputAdmission.ACCEPTED)
-            failInputOverflow("pending input admission (" + admission + ")", count);
+            reportInputRejection("raw write", admission, count);
     }
 
-    /** Input that cannot be admitted within finite memory fails the transport, never truncates silently. */
-    private void failInputOverflow(String edge, int bytes) {
+    /** A caller input was not admitted, so report the exact refusal without failing the session. */
+    private void reportInputRejection(String inputKind, TerminalParserWorker.InputAdmission admission, long bytes) {
+        if (admission == TerminalParserWorker.InputAdmission.OVERLOADED) mEmulatorClient.onInputRejected(this);
+        String message = "Rejected terminal " + inputKind + " input: " + admission + " (parser budget: " + bytes
+            + " bytes); no part of this input was accepted";
+        try {
+            Logger.logWarn(mClient, LOG_TAG, message);
+        } catch (Throwable loggingError) {
+            TerminalFailureUtils.rethrowFatal(loggingError);
+            try {
+                // A broken client logger must not turn an admission refusal into session failure.
+                Logger.logWarn(null, LOG_TAG, message + " (client warning callback failed)");
+            } catch (Throwable fallbackError) {
+                TerminalFailureUtils.rethrowFatal(fallbackError);
+            }
+        }
+    }
+
+    /** A transport-side refusal after worker acceptance must remain an explicit session failure. */
+    private void failOutboundTransport(String edge, int bytes) {
         if (mFailureRequested.get() || mProcessExited) return;
         IOException error = new IOException("Terminal " + edge + " rejected " + bytes + " input bytes");
-        TerminalParserWorker worker = mParserWorker;
         // Worker output happens inside the model monitor. Unwind to run() before
-        // teardown, signalling or callbacks; only non-worker admission fails here.
-        if (worker != null && worker.isWorkerThread()) throw new IllegalStateException(error);
-        onParserWorkerFailure(error);
+        // teardown, signalling or callbacks.
+        throw new IllegalStateException(error);
     }
 
     /** Write the Unicode code point to the terminal encoded in UTF-8. */
@@ -856,8 +927,8 @@ public final class TerminalSession extends TerminalOutput {
         if (worker != null) {
             TerminalParserWorker.InputAdmission admission = worker.requestPaste(text);
             if (admission != TerminalParserWorker.InputAdmission.ACCEPTED) {
-                failInputOverflow("paste admission (" + admission + ")",
-                    text == null ? 0 : (int) Math.min((long) text.length() * 3 + 16, Integer.MAX_VALUE));
+                reportInputRejection("paste", admission,
+                    text == null ? 0 : Math.min((long) text.length() * 3 + 16, Integer.MAX_VALUE));
             }
         } else if (mEmulator != null) {
             synchronized (mEmulator) {
@@ -873,7 +944,7 @@ public final class TerminalSession extends TerminalOutput {
         if (worker != null) {
             TerminalParserWorker.InputAdmission admission = worker.requestSendMouseEvent(button, x, y, pressed);
             if (admission != TerminalParserWorker.InputAdmission.ACCEPTED) {
-                failInputOverflow("mouse admission (" + admission + ")", 32);
+                reportInputRejection("mouse event", admission, 32);
             }
         } else if (mEmulator != null) {
             synchronized (mEmulator) {
@@ -1206,8 +1277,8 @@ public final class TerminalSession extends TerminalOutput {
             descriptorField.setAccessible(true);
             descriptorField.set(result, fileDescriptor);
         } catch (NoSuchFieldException | IllegalAccessException | IllegalArgumentException e) {
-            Logger.logStackTraceWithMessage(client, LOG_TAG, "Error accessing FileDescriptor#descriptor private field", e);
-            System.exit(1);
+            TerminalFailureUtils.log(client, LOG_TAG, "Error accessing FileDescriptor#descriptor private field", e);
+            throw new IllegalStateException("Unable to wrap terminal pty descriptor", e);
         }
         return result;
     }

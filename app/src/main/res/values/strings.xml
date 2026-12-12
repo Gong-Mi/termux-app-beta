@@ -256,4 +256,5 @@
     <!-- Donate Preference -->
     <string name="donate_preference_title">Donate</string>
 
+    <string name="msg_terminal_input_rejected">Terminal input not sent. Try again or paste a smaller amount.</string>
 </resources>

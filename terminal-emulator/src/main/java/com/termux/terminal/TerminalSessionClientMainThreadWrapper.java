@@ -28,6 +28,7 @@ public final class TerminalSessionClientMainThreadWrapper implements TerminalSes
     private volatile TerminalSessionClient mClient;
     private final Dispatcher mDispatcher;
     private final TerminalTextChangeCoalescer mTextChangeCoalescer;
+    private final TerminalTextChangeCoalescer mRejectionCoalescer;
 
     public TerminalSessionClientMainThreadWrapper(@NonNull TerminalSessionClient client, @NonNull Handler handler) {
         this(client, new HandlerDispatcher(handler));
@@ -38,6 +39,7 @@ public final class TerminalSessionClientMainThreadWrapper implements TerminalSes
         mClient = client;
         mDispatcher = dispatcher;
         mTextChangeCoalescer = new TerminalTextChangeCoalescer(dispatcher::post);
+        mRejectionCoalescer = new TerminalTextChangeCoalescer(dispatcher::post);
     }
 
     /**
@@ -58,6 +60,12 @@ public final class TerminalSessionClientMainThreadWrapper implements TerminalSes
         } else {
             mDispatcher.post(r);
         }
+    }
+
+    @Override
+    public void onInputRejected(@NonNull TerminalSession session) {
+        // A full input queue must not turn into an unbounded main Looper backlog.
+        mRejectionCoalescer.notify(() -> mClient.onInputRejected(session));
     }
 
     @Override

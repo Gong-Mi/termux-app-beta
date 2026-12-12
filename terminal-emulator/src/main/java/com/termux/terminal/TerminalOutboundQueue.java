@@ -46,6 +46,9 @@ final class TerminalOutboundQueue {
     private int mHeadOffset;
     /** Total bytes still buffered, including the partially consumed head chunk. */
     private int mPayloadBytes;
+    // Bytes and one chunk per accepted user command still upstream of this queue.
+    // Never hold this monitor while taking the worker admission or model lock.
+    private int mReservedBytes, mReservedChunks;
     private boolean mOpen = true;
 
     TerminalOutboundQueue() {
@@ -57,6 +60,34 @@ final class TerminalOutboundQueue {
         if (maxChunks <= 0) throw new IllegalArgumentException("maxChunks <= 0");
         mMaxPayloadBytes = maxPayloadBytes;
         mMaxChunks = maxChunks;
+    }
+
+    private boolean fits(int size) {
+        return size <= mMaxPayloadBytes - mPayloadBytes - mReservedBytes
+            && mChunks.size() + mReservedChunks < mMaxChunks;
+    }
+
+    synchronized OfferResult reserve(int size) {
+        if (size <= 0) throw new IllegalArgumentException("empty output reservation");
+        if (!mOpen) return OfferResult.CLOSED;
+        if (!fits(size)) return OfferResult.FULL;
+        mReservedBytes += size;
+        mReservedChunks++;
+        return OfferResult.ACCEPTED;
+    }
+
+    /** A dropped, empty or closed command must return its credit exactly once. */
+    synchronized void cancel(int size) {
+        if (size <= 0 || size > mReservedBytes || mReservedChunks <= 0)
+            throw new IllegalStateException("output reservation underflow");
+        mReservedBytes -= size;
+        mReservedChunks--;
+    }
+
+    synchronized OfferResult commit(int size, byte[] data, int offset, int count) {
+        cancel(size);
+        if (count > size) throw new IllegalStateException("encoded payload exceeded its reservation");
+        return offer(data, offset, count);
     }
 
     /**
@@ -72,7 +103,7 @@ final class TerminalOutboundQueue {
         synchronized (this) {
             if (!mOpen) return OfferResult.CLOSED;
             if (count == 0) return OfferResult.ACCEPTED;
-            if (count > mMaxPayloadBytes - mPayloadBytes || mChunks.size() >= mMaxChunks) {
+            if (!fits(count)) {
                 return OfferResult.FULL;
             }
             byte[] copy = new byte[count];

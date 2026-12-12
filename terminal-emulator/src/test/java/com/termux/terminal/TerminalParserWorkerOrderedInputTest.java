@@ -299,6 +299,25 @@ public class TerminalParserWorkerOrderedInputTest extends TestCase {
         assertInputBudgetReleased();
     }
 
+    public void testLargeAcceptedPasteRemainsWholeAndKeepsFollowingKeyInFifoOrder() throws Exception {
+        char[] chars = new char[512 * 1024];
+        Arrays.fill(chars, 'p');
+        String paste = new String(chars);
+        startWorker();
+
+        assertEquals("a large paste that fits the bound must be admitted whole",
+            TerminalParserWorker.InputAdmission.ACCEPTED, worker.requestPaste(paste));
+        assertEquals(TerminalParserWorker.InputAdmission.ACCEPTED,
+            worker.requestWrite(utf8("K"), 0, 1));
+        awaitAllInputProcessed();
+
+        List<String> writes = output.snapshotWrites();
+        assertEquals("paste must stay one transport operation before the later key", 2, writes.size());
+        assertTrue("accepted paste bytes changed or were truncated", paste.equals(writes.get(0)));
+        assertEquals("K", writes.get(1));
+        assertInputBudgetReleased();
+    }
+
     public void testOversizedRawWriteIsRejectedWholeAndChargesNothing() {
         byte[] oversized = new byte[TerminalParserWorker.MAX_PENDING_INPUT_BYTES + 1];
         assertEquals("a chunk larger than the pending-input budget must be rejected, not truncated",
