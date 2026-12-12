@@ -20,9 +20,10 @@ public final class TerminalBuffer {
     /** The index in the circular buffer where the visible screen starts. */
     private int mScreenFirstRow = 0;
 
-    /** 变更台账：自上次 {@link #getAndClearDirtyRowBits()} 以来被修改过的行（内部坐标系，位图）。
-     *  纯审计/调试用，不参与任何渲染行为；渲染方用它在帧边界弄清“解析/模型改了哪几行”，从而把问题归属到
-     *  解析侧还是渲染侧。 */
+    /** Stable identity for row reuse without retaining the mutable buffer and its history. */
+    final Object mSnapshotIdentity = new Object();
+
+    /** Rows modified since the last published snapshot, indexed in this buffer's ring. */
     private int mDirtyMutationCount = 0;
     private long[] mDirtyRowBits;
 
@@ -43,8 +44,7 @@ public final class TerminalBuffer {
         blockSet(0, 0, columns, screenRows, ' ', TextStyle.NORMAL);
     }
 
-    /** 记录内部行 [firstInternalRow, lastInternalRow]（含端点，必要时按环形处理）自上次清除以来被修改。
-     *  纯台账记账：不改变任何渲染/解析行为。 */
+    /** Mark an inclusive, non-wrapping span of internal rows for the next snapshot. */
     private void markRowsDirty(int firstInternalRow, int lastInternalRow) {
         if (mTotalRows == 0) return;
         mDirtyMutationCount++;
@@ -79,8 +79,7 @@ public final class TerminalBuffer {
         return mDirtyMutationCount;
     }
 
-    /** 取出并清零变更台账：返回自上次调用以来被修改过的行的位图（内部坐标系），同时重置批次计数。
-     *  仅用于渲染/解析交接审计与调试，不改变任何渲染行为。 */
+    /** Consume once per snapshot: clearing earlier would make modified rows eligible for reuse. */
     public final long[] getAndClearDirtyRowBits() {
         final long[] copy;
         if (mDirtyRowBits == null) {
@@ -484,7 +483,7 @@ public final class TerminalBuffer {
      * @param dy destination Y coordinate
      */
     public void blockCopy(int sx, int sy, int w, int h, int dx, int dy) {
-        if (w == 0) return;
+        if (w == 0 || h == 0) return;
         if (sx < 0 || sx + w > mColumns || sy < 0 || sy + h > mScreenRows || dx < 0 || dx + w > mColumns || dy < 0 || dy + h > mScreenRows)
             throw new IllegalArgumentException();
         boolean copyingUp = sy > dy;
@@ -493,14 +492,12 @@ public final class TerminalBuffer {
             TerminalRow sourceRow = allocateFullLineIfNecessary(externalToInternalRow(sy + y2));
             allocateFullLineIfNecessary(externalToInternalRow(dy + y2)).copyInterval(sourceRow, sx, sx + w, dx);
         }
-        // 台账：区间重叠时源/目标都可能被改写，整段记脏；不重叠则只有目标区:
-        int srcFirst = externalToInternalRow(sy), srcLast = externalToInternalRow(sy + h - 1);
-        int dstFirst = externalToInternalRow(dy), dstLast = externalToInternalRow(dy + h - 1);
-        if (sy < dy + h && dy < sy + h) {
-            markRowsDirtyCyclic(Math.min(srcFirst, dstFirst), Math.max(srcLast, dstLast));
-        } else {
-            markRowsDirtyCyclic(dstFirst, dstLast);
-        }
+        // Form the union in logical coordinates: physical min/max loses rows at the ring seam.
+        // For disjoint regions only the destination changes.
+        boolean overlap = sy < dy + h && dy < sy + h;
+        int first = overlap ? Math.min(sy, dy) : dy;
+        int last = (overlap ? Math.max(sy, dy) : dy) + h - 1;
+        markRowsDirtyCyclic(externalToInternalRow(first), externalToInternalRow(last));
     }
 
     /**

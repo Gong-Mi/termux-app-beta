@@ -41,6 +41,7 @@ public class TerminalRendererPixelLoopCostTest {
     private static final class CountingCanvas extends Canvas {
         int textRuns;
         int rects;
+        float rectHeight;
         int saves;
         int scales;
         int restores;
@@ -54,6 +55,7 @@ public class TerminalRendererPixelLoopCostTest {
         @Override
         public void drawRect(float left, float top, float right, float bottom, Paint paint) {
             rects++;
+            rectHeight = bottom - top;
         }
 
         @Override
@@ -167,6 +169,26 @@ public class TerminalRendererPixelLoopCostTest {
         byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
         emulator.append(bytes, bytes.length);
         return new TerminalRenderFrame(emulator, 0, null, 0, 0, 0, -1, -1);
+    }
+
+    @Test
+    public void concealedBlocksFillTheEntireBackground() throws Exception {
+        TerminalRenderer renderer = new TerminalRenderer(21, Typeface.MONOSPACE);
+        // Mockable android.jar reports zero font metrics. Fix the cell height for the geometry oracle.
+        Field spacing = TerminalRenderer.class.getDeclaredField("mFontLineSpacing");
+        spacing.setAccessible(true);
+        spacing.setInt(renderer, 20);
+        Field baseline = TerminalRenderer.class.getDeclaredField("mFontLineSpacingAndAscent");
+        baseline.setAccessible(true);
+        baseline.setInt(renderer, 20);
+        for (char block : new char[]{'▀', '▄', '█'}) {
+            CountingCanvas canvas = new CountingCanvas();
+            String row = new String(new char[COLUMNS]).replace('\0', block);
+            renderer.render(frameFor("\033[?25l\033[41;8m" + row), canvas);
+            assertEquals(0, canvas.textRuns);
+            assertEquals(1, canvas.rects);
+            assertEquals("background height for " + block, 20f, canvas.rectHeight, 0f);
+        }
     }
 
     @Test

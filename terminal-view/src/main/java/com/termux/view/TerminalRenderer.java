@@ -422,21 +422,16 @@ public final class TerminalRenderer {
 
         // Fast path: uniform block-element runs (▀, ▄, █) without cursor or text decorations
         // are drawn as exact cell rectangles, bypassing Minikin shaping and the glyph atlas.
-        if (runBlockChar > 0 && cursor == 0 && !underline && !strikeThrough) {
+        // Concealed blocks use the ordinary full-cell background path below, like spaces.
+        if (runBlockChar > 0 && !invisible && cursor == 0 && !underline && !strikeThrough) {
             long t1 = timingEnabled ? System.nanoTime() : 0L;
             if (timingEnabled) mRenderSteps.recordPaintSetupNanos(t1 - t0);
 
-            if (!invisible && dim) foreColor = applyDim(foreColor);
+            if (dim) foreColor = applyDim(foreColor);
             if (runBlockChar == 0x2588) {
-                if (!invisible) {
-                    setBgColor(foreColor);
-                    canvas.drawRect(unscaledLeft, cellTop, unscaledRight, y, mBgPaint);
-                    mRenderSteps.recordDrawRectCall();
-                } else if (backColor != defaultBg) {
-                    setBgColor(backColor);
-                    canvas.drawRect(unscaledLeft, cellTop, unscaledRight, y, mBgPaint);
-                    mRenderSteps.recordDrawRectCall();
-                }
+                setBgColor(foreColor);
+                canvas.drawRect(unscaledLeft, cellTop, unscaledRight, y, mBgPaint);
+                mRenderSteps.recordDrawRectCall();
             } else if (runBlockChar == 0x2580) {
                 final float mid = cellTop + (y - cellTop) * 0.5f;
                 if (backColor != defaultBg) {
@@ -444,11 +439,9 @@ public final class TerminalRenderer {
                     canvas.drawRect(unscaledLeft, mid, unscaledRight, y, mBgPaint);
                     mRenderSteps.recordDrawRectCall();
                 }
-                if (!invisible) {
-                    setBgColor(foreColor);
-                    canvas.drawRect(unscaledLeft, cellTop, unscaledRight, mid, mBgPaint);
-                    mRenderSteps.recordDrawRectCall();
-                }
+                setBgColor(foreColor);
+                canvas.drawRect(unscaledLeft, cellTop, unscaledRight, mid, mBgPaint);
+                mRenderSteps.recordDrawRectCall();
             } else { // 0x2584
                 final float mid = cellTop + (y - cellTop) * 0.5f;
                 if (backColor != defaultBg) {
@@ -456,11 +449,9 @@ public final class TerminalRenderer {
                     canvas.drawRect(unscaledLeft, cellTop, unscaledRight, mid, mBgPaint);
                     mRenderSteps.recordDrawRectCall();
                 }
-                if (!invisible) {
-                    setBgColor(foreColor);
-                    canvas.drawRect(unscaledLeft, mid, unscaledRight, y, mBgPaint);
-                    mRenderSteps.recordDrawRectCall();
-                }
+                setBgColor(foreColor);
+                canvas.drawRect(unscaledLeft, mid, unscaledRight, y, mBgPaint);
+                mRenderSteps.recordDrawRectCall();
             }
             if (timingEnabled) mRenderSteps.recordDrawRectNanos(System.nanoTime() - t1);
             return;

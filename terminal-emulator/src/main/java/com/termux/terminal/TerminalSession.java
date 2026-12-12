@@ -70,6 +70,8 @@ public final class TerminalSession extends TerminalOutput {
 
     /** Latest frame published by the parser worker, used by main-thread snapshot methods. */
     private volatile TerminalModelFrame mLatestFrame;
+    /** Bottom-of-screen frame retained for views that attach after the worker stopped. */
+    private volatile TerminalModelFrame mStoppedAttachFrame;
 
     /** The pid of the shell process. 0 if not started and -1 if finished running. */
     volatile int mShellPid;
@@ -154,40 +156,81 @@ public final class TerminalSession extends TerminalOutput {
      * Set the sink that receives immutable terminal model frames from the parser worker.
      * The worker caches the latest frame for snapshot methods and forwards it to the view sink.
      * A non-null sink is immediately sent the current screen so a freshly attached consumer
-     * does not sit on an empty mailbox until the next output (audit L2-1).
+     * does not sit on an empty mailbox until the next output (audit L2-1). When the worker has
+     * already stopped, the final screen is captured here instead: a stopped worker can never
+     * answer requestFramePublish, and a reattached view would otherwise stay black.
      */
-    public synchronized void setFrameSink(TerminalFrameSink sink) {
+    public void setFrameSink(TerminalFrameSink sink) {
         final TerminalFrameSink delegate = sink;
-        mFrameSink = new TerminalFrameSink() {
-            @Override
-            public void publishFrame(TerminalModelFrame frame) {
-                synchronized (TerminalSession.this) {
-                    // A worker can retain the previous route across detach/reattach.
-                    // Only the current route may update the snapshot cache.
-                    if (mFrameSink != this) return;
-                    mLatestFrame = frame;
+        final TerminalFrameSink route;
+        final TerminalParserWorker worker;
+        boolean captureForAttach = false;
+        boolean requestPublish = false;
+        synchronized (this) {
+            route = new TerminalFrameSink() {
+                @Override
+                public void publishFrame(TerminalModelFrame frame) {
+                    synchronized (TerminalSession.this) {
+                        // A worker can retain the previous route across detach/reattach.
+                        // Only the current route may update the snapshot cache.
+                        if (mFrameSink != this) return;
+                        mLatestFrame = frame;
+                    }
+                    if (delegate != null) delegate.publishFrame(frame);
                 }
-                if (delegate != null) delegate.publishFrame(frame);
-            }
 
-            @Override
-            public boolean shouldCaptureSnapshot() {
-                return delegate == null || delegate.shouldCaptureSnapshot();
-            }
+                @Override
+                public boolean shouldCaptureSnapshot() {
+                    return delegate == null || delegate.shouldCaptureSnapshot();
+                }
 
-            @Override
-            public void onFrameConsumed(TerminalModelFrame frame) {
-                if (delegate != null) delegate.onFrameConsumed(frame);
+                @Override
+                public void onFrameConsumed(TerminalModelFrame frame) {
+                    if (delegate != null) delegate.onFrameConsumed(frame);
+                }
+            };
+            mFrameSink = route;
+            worker = mParserWorker;
+            if (worker != null) {
+                worker.setFrameSink(route);
+                if (delegate != null) {
+                    if (worker.isStopped() || mProcessExited || mFailureCompleted.get()) {
+                        captureForAttach = true;
+                    } else {
+                        requestPublish = true;
+                    }
+                }
+            } else if (delegate != null && (mProcessExited || mFailureCompleted.get())) {
+                captureForAttach = true;
             }
-        };
-        if (mParserWorker != null) {
-            mParserWorker.setFrameSink(mFrameSink);
-            if (delegate != null) {
-                // The fresh consumer has an empty frame mailbox; ask the worker to publish
-                // the current screen once (audit L2-1). Idle sessions would otherwise stay
-                // black until their next output because no paint trigger ever fires.
-                mParserWorker.requestFramePublish();
+        }
+        // Publish outside the session monitor: a view callback must never run under it.
+        if (captureForAttach) {
+            TerminalModelFrame frame = attachFrame();
+            if (frame != null) route.publishFrame(frame);
+        } else if (requestPublish) {
+            worker.requestFramePublish();
+        }
+    }
+
+    /**
+     * Capture (or reuse) the bottom-of-screen frame for a consumer attaching to an inactive
+     * session. The cache is keyed by the model revision, so a repeated attach of a finished
+     * session replays the same immutable frame instead of allocating another snapshot.
+     */
+    private TerminalModelFrame attachFrame() {
+        TerminalEmulator emulator = mEmulator;
+        if (emulator == null) return null;
+        synchronized (emulator) {
+            TerminalModelFrame cached = mStoppedAttachFrame;
+            if (cached != null && cached.topRow == 0
+                    && cached.screenRevision == emulator.getScreenRevision()
+                    && cached.columns == emulator.mColumns && cached.rows == emulator.mRows) {
+                return cached;
             }
+            TerminalModelFrame frame = new TerminalModelFrame(emulator, 0, null, 0);
+            mStoppedAttachFrame = frame;
+            return frame;
         }
     }
 

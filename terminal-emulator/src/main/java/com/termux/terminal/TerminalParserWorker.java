@@ -133,6 +133,11 @@ public final class TerminalParserWorker {
         return mMetrics.snapshot();
     }
 
+    /** True once the worker loop has consumed a stop sentinel or finished the session. */
+    public boolean isStopped() {
+        return mStopped;
+    }
+
     /** Replace the frame route for a reattached/recreated view. */
     public void setFrameSink(TerminalFrameSink frameSink) {
         mFrameSink = frameSink;
