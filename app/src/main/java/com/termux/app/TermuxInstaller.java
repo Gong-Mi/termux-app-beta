@@ -204,8 +204,8 @@ final class TermuxInstaller {
                                         while ((readBytes = zipInput.read(buffer)) != -1)
                                             outStream.write(buffer, 0, readBytes);
                                     }
-                                    if (zipEntryName.startsWith("bin/") || zipEntryName.startsWith("libexec") ||
-                                        zipEntryName.startsWith("lib/apt/apt-helper") || zipEntryName.startsWith("lib/apt/methods") ||
+                                    if (zipEntryName.startsWith("bin/") || zipEntryName.startsWith("libexec/") ||
+                                        zipEntryName.startsWith("lib/apt/apt-helper") || zipEntryName.startsWith("lib/apt/methods/") ||
                                         zipEntryName.equals("etc/termux/bootstrap/termux-bootstrap-second-stage.sh")) {
                                         //noinspection OctalInteger
                                         Os.chmod(targetFile.getAbsolutePath(), 0700);
@@ -223,45 +223,58 @@ final class TermuxInstaller {
 
                     Logger.logInfo(LOG_TAG, "Moving termux prefix staging to prefix directory.");
 
-                    if (!TERMUX_STAGING_PREFIX_DIR.renameTo(TERMUX_PREFIX_DIR)) {
-                        throw new RuntimeException("Moving termux prefix staging to prefix directory failed");
-                    }
+                    boolean prefixMoved = false;
+                    boolean installSucceeded = false;
+                    try {
+                        if (!TERMUX_STAGING_PREFIX_DIR.renameTo(TERMUX_PREFIX_DIR)) {
+                            throw new RuntimeException("Moving termux prefix staging to prefix directory failed");
+                        }
+                        prefixMoved = true;
 
-                    // Run Termux bootstrap second stage.
-                    String termuxBootstrapSecondStageFile = TERMUX_PREFIX_DIR_PATH + "/etc/termux/bootstrap/termux-bootstrap-second-stage.sh";
-                    if (!FileUtils.fileExists(termuxBootstrapSecondStageFile, false)) {
-                        Logger.logInfo(LOG_TAG, "Not running Termux bootstrap second stage since script not found at \"" + termuxBootstrapSecondStageFile + "\" path.");
-                    } else {
-                        if (!FileUtils.fileExists(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", true)) {
+                        // Run Termux bootstrap second stage.
+                        String termuxBootstrapSecondStageFile = TERMUX_PREFIX_DIR_PATH + "/etc/termux/bootstrap/termux-bootstrap-second-stage.sh";
+                        if (!FileUtils.fileExists(termuxBootstrapSecondStageFile, false)) {
+                            Logger.logInfo(LOG_TAG, "Not running Termux bootstrap second stage since script not found at \"" + termuxBootstrapSecondStageFile + "\" path.");
+                        } else if (!FileUtils.fileExists(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", true)) {
                             Logger.logInfo(LOG_TAG, "Not running Termux bootstrap second stage since bash not found.");
+                        } else {
+                            Logger.logInfo(LOG_TAG, "Running Termux bootstrap second stage.");
+
+                            ExecutionCommand executionCommand = new ExecutionCommand(-1,
+                                    termuxBootstrapSecondStageFile, null, null,
+                                    null, ExecutionCommand.Runner.APP_SHELL.getName(), false);
+                            executionCommand.commandLabel = "Termux Bootstrap Second Stage Command";
+                            executionCommand.backgroundCustomLogLevel = Logger.LOG_LEVEL_NORMAL;
+                            AppShell appShell = AppShell.execute(activity, executionCommand, null, new TermuxShellEnvironment(), null, true);
+                            if (appShell == null || !executionCommand.isSuccessful() || executionCommand.resultData.exitCode != 0) {
+                                // Generate debug report before deleting broken prefix directory to get `stat` info at time of failure.
+                                showBootstrapErrorDialog(activity, whenDone, MarkdownUtils.getMarkdownCodeForString(executionCommand.toString(), true));
+
+                                // Delete prefix directory as otherwise when app is restarted, the broken prefix directory would be used and logged into.
+                                Logger.logInfo(LOG_TAG, "Deleting broken termux prefix.");
+                                error = FileUtils.deleteFile("termux prefix directory", TERMUX_PREFIX_DIR_PATH, true);
+                                if (error != null)
+                                    Logger.logErrorExtended(LOG_TAG, error.toString());
+                                prefixMoved = false;
+                                return;
+                            }
                         }
-                        Logger.logInfo(LOG_TAG, "Running Termux bootstrap second stage.");
 
-                        ExecutionCommand executionCommand = new ExecutionCommand(-1,
-                                termuxBootstrapSecondStageFile, null, null,
-                                null, ExecutionCommand.Runner.APP_SHELL.getName(), false);
-                        executionCommand.commandLabel = "Termux Bootstrap Second Stage Command";
-                        executionCommand.backgroundCustomLogLevel = Logger.LOG_LEVEL_NORMAL;
-                        AppShell appShell = AppShell.execute(activity, executionCommand, null, new TermuxShellEnvironment(), null, true);
-                        if (appShell == null || !executionCommand.isSuccessful() || executionCommand.resultData.exitCode != 0) {
-                            // Generate debug report before deleting broken prefix directory to get `stat` info at time of failure.
-                            showBootstrapErrorDialog(activity, whenDone, MarkdownUtils.getMarkdownCodeForString(executionCommand.toString(), true));
+                        Logger.logInfo(LOG_TAG, "Bootstrap packages installed successfully.");
 
-                            // Delete prefix directory as otherwise when app is restarted, the broken prefix directory would be used and logged into.
-                            Logger.logInfo(LOG_TAG, "Deleting broken termux prefix.");
-                            error = FileUtils.deleteFile("termux prefix directory", TERMUX_PREFIX_DIR_PATH, true);
-                            if (error != null)
-                                Logger.logErrorExtended(LOG_TAG, error.toString());
-                            return;
+                        // Recreate env file since termux prefix was wiped earlier
+                        TermuxShellEnvironment.writeEnvironmentToFile(activity);
+                        installSucceeded = true;
+
+                        activity.runOnUiThread(whenDone);
+                    } finally {
+                        if (prefixMoved && !installSucceeded) {
+                            Logger.logInfo(LOG_TAG, "Deleting broken termux prefix after unexpected failure.");
+                            Error cleanupError = FileUtils.deleteFile("termux prefix directory", TERMUX_PREFIX_DIR_PATH, true);
+                            if (cleanupError != null)
+                                Logger.logErrorExtended(LOG_TAG, cleanupError.toString());
                         }
                     }
-
-                    Logger.logInfo(LOG_TAG, "Bootstrap packages installed successfully.");
-
-                    // Recreate env file since termux prefix was wiped earlier
-                    TermuxShellEnvironment.writeEnvironmentToFile(activity);
-
-                    activity.runOnUiThread(whenDone);
 
                 } catch (final Exception e) {
                     showBootstrapErrorDialog(activity, whenDone, Logger.getStackTracesMarkdownString(null, Logger.getStackTracesStringArray(e)));

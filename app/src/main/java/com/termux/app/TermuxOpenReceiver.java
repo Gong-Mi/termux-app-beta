@@ -33,6 +33,10 @@ public class TermuxOpenReceiver extends BroadcastReceiver {
 
     @Override
     public void onReceive(Context context, Intent intent) {
+        if (intent == null) {
+            Logger.logError(LOG_TAG, "Called without intent");
+            return;
+        }
         final Uri data = intent.getData();
         if (data == null) {
             Logger.logError(LOG_TAG, "Called without intent data");
@@ -44,7 +48,7 @@ public class TermuxOpenReceiver extends BroadcastReceiver {
 
         final String contentTypeExtra = intent.getStringExtra("content-type");
         final boolean useChooser = intent.getBooleanExtra("chooser", false);
-        final String intentAction = intent.getAction() == null ? Intent.ACTION_VIEW : intent.getAction();
+        String intentAction = intent.getAction() == null ? Intent.ACTION_VIEW : intent.getAction();
         switch (intentAction) {
             case Intent.ACTION_SEND:
             case Intent.ACTION_VIEW:
@@ -52,6 +56,7 @@ public class TermuxOpenReceiver extends BroadcastReceiver {
                 break;
             default:
                 Logger.logError(LOG_TAG, "Invalid action '" + intentAction + "', using 'view'");
+                intentAction = Intent.ACTION_VIEW;
                 break;
         }
 
@@ -94,10 +99,14 @@ public class TermuxOpenReceiver extends BroadcastReceiver {
         if (contentTypeExtra == null) {
             String fileName = fileToShare.getName();
             int lastDotIndex = fileName.lastIndexOf('.');
-            String fileExtension = fileName.substring(lastDotIndex + 1);
-            MimeTypeMap mimeTypes = MimeTypeMap.getSingleton();
-            // Lower casing makes it work with e.g. "JPG":
-            contentTypeToUse = mimeTypes.getMimeTypeFromExtension(fileExtension.toLowerCase());
+            if (lastDotIndex >= 0 && lastDotIndex < fileName.length() - 1) {
+                String fileExtension = fileName.substring(lastDotIndex + 1);
+                MimeTypeMap mimeTypes = MimeTypeMap.getSingleton();
+                // Lower casing makes it work with e.g. "JPG":
+                contentTypeToUse = mimeTypes.getMimeTypeFromExtension(fileExtension.toLowerCase());
+            } else {
+                contentTypeToUse = null;
+            }
             if (contentTypeToUse == null) contentTypeToUse = "application/octet-stream";
         } else {
             contentTypeToUse = contentTypeExtra;
@@ -133,9 +142,57 @@ public class TermuxOpenReceiver extends BroadcastReceiver {
             return true;
         }
 
+        private static boolean isPathEqualOrUnder(String path, String root) {
+            return path.equals(root) || path.startsWith(root + File.separator);
+        }
+
+        private static boolean isProtectedPropertiesPath(String canonicalPath) {
+            for (String candidate : TermuxConstants.TERMUX_PROPERTIES_FILE_PATHS_LIST) {
+                try {
+                    if (canonicalPath.equals(new File(candidate).getCanonicalPath())) return true;
+                } catch (IOException ignored) {
+                }
+            }
+            for (String candidate : TermuxConstants.TERMUX_FLOAT_PROPERTIES_FILE_PATHS_LIST) {
+                try {
+                    if (canonicalPath.equals(new File(candidate).getCanonicalPath())) return true;
+                } catch (IOException ignored) {
+                }
+            }
+            return false;
+        }
+
+        private File validateAndResolveFile(@NonNull Uri uri) throws IOException {
+            String uriPath = uri.getPath();
+            if (uriPath == null) {
+                throw new IllegalArgumentException("Invalid uri path");
+            }
+            File file = new File(uriPath);
+            String path = file.getCanonicalPath();
+            String filesPath = new File(TermuxConstants.TERMUX_FILES_DIR_PATH).getCanonicalPath();
+            String storagePath = Environment.getExternalStorageDirectory().getCanonicalPath();
+            // See https://support.google.com/faqs/answer/7496913:
+            if (!(isPathEqualOrUnder(path, filesPath) || isPathEqualOrUnder(path, storagePath))) {
+                throw new IllegalArgumentException("Invalid path: " + path);
+            }
+
+            // If TermuxConstants.PROP_ALLOW_EXTERNAL_APPS property is not set to "true", then throw exception
+            String errmsg = TermuxPluginUtils.checkIfAllowExternalAppsPolicyIsViolated(getContext(), LOG_TAG);
+            if (errmsg != null) {
+                throw new IllegalArgumentException(errmsg);
+            }
+
+            return file;
+        }
+
         @Override
         public Cursor query(@NonNull Uri uri, String[] projection, String selection, String[] selectionArgs, String sortOrder) {
-            File file = new File(uri.getPath());
+            File file;
+            try {
+                file = validateAndResolveFile(uri);
+            } catch (IOException e) {
+                throw new IllegalArgumentException(e);
+            }
 
             if (projection == null) {
                 projection = new String[]{
@@ -154,7 +211,7 @@ public class TermuxOpenReceiver extends BroadcastReceiver {
                         value = file.getName();
                         break;
                     case MediaStore.MediaColumns.SIZE:
-                        value = (int) file.length();
+                        value = file.length();
                         break;
                     case MediaStore.MediaColumns._ID:
                         value = 1;
@@ -173,8 +230,9 @@ public class TermuxOpenReceiver extends BroadcastReceiver {
         @Override
         public String getType(@NonNull Uri uri) {
             String path = uri.getLastPathSegment();
+            if (path == null) return null;
             int extIndex = path.lastIndexOf('.') + 1;
-            if (extIndex > 0) {
+            if (extIndex > 0 && extIndex < path.length()) {
                 MimeTypeMap mimeMap = MimeTypeMap.getSingleton();
                 String ext = path.substring(extIndex).toLowerCase();
                 return mimeMap.getMimeTypeFromExtension(ext);
@@ -199,28 +257,17 @@ public class TermuxOpenReceiver extends BroadcastReceiver {
 
         @Override
         public ParcelFileDescriptor openFile(@NonNull Uri uri, @NonNull String mode) throws FileNotFoundException {
-            File file = new File(uri.getPath());
+            File file;
             try {
+                file = validateAndResolveFile(uri);
                 String path = file.getCanonicalPath();
                 String callingPackageName = getCallingPackage();
                 Logger.logDebug(LOG_TAG, "Open file request received from " + callingPackageName + " for \"" + path + "\" with mode \"" + mode + "\"");
-                String storagePath = Environment.getExternalStorageDirectory().getCanonicalPath();
-                // See https://support.google.com/faqs/answer/7496913:
-                if (!(path.startsWith(TermuxConstants.TERMUX_FILES_DIR_PATH) || path.startsWith(storagePath))) {
-                    throw new IllegalArgumentException("Invalid path: " + path);
-                }
-
-                // If TermuxConstants.PROP_ALLOW_EXTERNAL_APPS property to not set to "true", then throw exception
-                String errmsg = TermuxPluginUtils.checkIfAllowExternalAppsPolicyIsViolated(getContext(), LOG_TAG);
-                if (errmsg != null) {
-                    throw new IllegalArgumentException(errmsg);
-                }
 
                 // **DO NOT** allow these files to be modified by ContentProvider exposed to external
                 // apps, since they may silently modify the values for security properties like
                 // TermuxConstants.PROP_ALLOW_EXTERNAL_APPS set by users without their explicit consent.
-                if (TermuxConstants.TERMUX_PROPERTIES_FILE_PATHS_LIST.contains(path) ||
-                    TermuxConstants.TERMUX_FLOAT_PROPERTIES_FILE_PATHS_LIST.contains(path)) {
+                if (isProtectedPropertiesPath(path)) {
                     mode = "r";
                 }
 
