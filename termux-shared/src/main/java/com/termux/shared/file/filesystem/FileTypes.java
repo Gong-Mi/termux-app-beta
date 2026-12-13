@@ -19,7 +19,7 @@ public class FileTypes {
     public static String convertFileTypeFlagsToNamesString(int fileTypeFlags) {
         StringBuilder fileTypeFlagsStringBuilder = new StringBuilder();
 
-        FileType[] fileTypes = {FileType.REGULAR, FileType.DIRECTORY, FileType.SYMLINK, FileType.CHARACTER, FileType.FIFO, FileType.BLOCK, FileType.UNKNOWN};
+        FileType[] fileTypes = {FileType.REGULAR, FileType.DIRECTORY, FileType.SYMLINK, FileType.CHARACTER, FileType.FIFO, FileType.BLOCK, FileType.SOCKET, FileType.UNKNOWN};
         for (FileType fileType : fileTypes) {
             if ((fileTypeFlags & fileType.getValue()) > 0)
                 fileTypeFlagsStringBuilder.append(fileType.getName()).append(",");

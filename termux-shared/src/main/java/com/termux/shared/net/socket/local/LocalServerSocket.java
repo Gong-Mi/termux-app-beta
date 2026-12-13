@@ -232,9 +232,8 @@ public class LocalServerSocket implements Closeable {
                 // mean the server fd is gone. Both exit the loop (return null = listener
                 // stopped) instead of spinning: each retry spawned an onError thread and
                 // EMFILE/ECONNABORTED storms would loop forever.
-                int errno = result.errno;
-                if (result != null && (errno == 22 /* EINVAL */ || errno == 9 /* EBADF */)) {
-                    Logger.logDebug(LOG_TAG, "accept loop exiting after shutdown, errno=" + errno);
+                if (result != null && (result.errno == 22 /* EINVAL */ || result.errno == 9 /* EBADF */)) {
+                    Logger.logDebug(LOG_TAG, "accept loop exiting after shutdown, errno=" + result.errno);
                     return null;
                 }
                 mLocalSocketManager.onError(

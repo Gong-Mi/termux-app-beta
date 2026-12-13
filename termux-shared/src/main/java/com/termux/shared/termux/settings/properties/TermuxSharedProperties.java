@@ -25,7 +25,7 @@ public abstract class TermuxSharedProperties {
     protected final Set<String> mPropertiesList;
     protected final SharedPropertiesParser mSharedPropertiesParser;
     protected File mPropertiesFile;
-    protected SharedProperties mSharedProperties;
+    protected volatile SharedProperties mSharedProperties;
 
     public static final String LOG_TAG = "TermuxSharedProperties";
 
@@ -47,10 +47,9 @@ public abstract class TermuxSharedProperties {
         // called or a higher priority file may have been created afterward. Otherwise, if no file
         // was found, then default props would keep loading, since mSharedProperties would be null. #2836
         mPropertiesFile = SharedProperties.getPropertiesFileFromList(mPropertiesFilePaths, LOG_TAG);
-        mSharedProperties = null;
-        mSharedProperties = new SharedProperties(mContext, mPropertiesFile, mPropertiesList, mSharedPropertiesParser);
-
-        mSharedProperties.loadPropertiesFromDisk();
+        SharedProperties sharedProperties = new SharedProperties(mContext, mPropertiesFile, mPropertiesList, mSharedPropertiesParser);
+        sharedProperties.loadPropertiesFromDisk();
+        mSharedProperties = sharedProperties;
         dumpPropertiesToLog();
         dumpInternalPropertiesToLog();
     }
@@ -476,12 +475,12 @@ public abstract class TermuxSharedProperties {
 
         char c = input.charAt(0);
         int codePoint = c;
-        if (Character.isLowSurrogate(c)) {
-            if (input.length() != 2 || Character.isHighSurrogate(input.charAt(1))) {
+        if (Character.isHighSurrogate(c)) {
+            if (input.length() != 2 || !Character.isLowSurrogate(input.charAt(1))) {
                 Logger.logError(LOG_TAG, "Keyboard shortcut '" + key + "' is not Ctrl+<something>");
                 return null;
             } else {
-                codePoint = Character.toCodePoint(input.charAt(1), c);
+                codePoint = Character.toCodePoint(c, input.charAt(1));
             }
         }
 

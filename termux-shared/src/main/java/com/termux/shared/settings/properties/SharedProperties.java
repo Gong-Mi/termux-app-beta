@@ -597,7 +597,7 @@ public class SharedProperties {
      * @return Returns the {@code value} as is if within range. Otherwise returns default value.
      */
     public static float getDefaultIfNotInRange(String key, float value, float def, float min, float max, boolean logErrorOnInvalidValue, boolean ignoreErrorIfValueZero, String logTag) {
-        if (value < min || value > max) {
+        if (Float.isNaN(value) || value < min || value > max) {
             if (logErrorOnInvalidValue && (!ignoreErrorIfValueZero || value != 0)) {
                 if (key != null)
                     Logger.logError(logTag, "The value \"" + value + "\" for the key \"" + key + "\" is not within the range " + min +  "-" + max +  " (inclusive). Using default value \"" + def + "\" instead.");

@@ -196,6 +196,7 @@ public class ExtraKeysInfo {
 
     @NonNull
     public static ExtraKeysConstants.ExtraKeyDisplayMap getCharDisplayMapForStyle(String style) {
+        if (style == null) return EXTRA_KEY_DISPLAY_MAPS.DEFAULT_CHAR_DISPLAY;
         switch (style) {
             case "arrows-only":
                 return EXTRA_KEY_DISPLAY_MAPS.ARROWS_ONLY_CHAR_DISPLAY;
