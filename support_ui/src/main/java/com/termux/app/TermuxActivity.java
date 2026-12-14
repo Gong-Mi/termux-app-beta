@@ -199,9 +199,6 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         Logger.logDebug(LOG_TAG, "onCreate");
         mIsOnResumeAfterOnCreate = true;
 
-        // Initialize IME diagnostic probe
-        com.termux.shared.view.ImeProbeLogger.getInstance().init();
-
         if (savedInstanceState != null)
             mIsActivityRecreated = savedInstanceState.getBoolean(ARG_ACTIVITY_RECREATED, false);
 
@@ -215,6 +212,9 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         setActivityTheme();
 
         super.onCreate(savedInstanceState);
+
+        // Initialize the IME probe in app-private storage; do not touch the legacy public log.
+        com.termux.shared.view.ImeProbeLogger.getInstance().init(this);
 
         setContentView(R.layout.activity_termux);
 
@@ -326,7 +326,9 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
         Logger.logVerbose(LOG_TAG, "onResume");
 
-        com.termux.shared.view.ImeProbeLogger.getInstance().logLifecycle("RESUME",
+        com.termux.shared.view.ImeProbeLogger imeProbeLogger = com.termux.shared.view.ImeProbeLogger.getInstance();
+        if (!imeProbeLogger.isEnabled()) imeProbeLogger.init(this);
+        imeProbeLogger.logLifecycle("RESUME",
             "created=" + mIsOnResumeAfterOnCreate, "recreated=" + mIsActivityRecreated);
 
         if (mIsInvalidState) return;

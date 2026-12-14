@@ -1,6 +1,6 @@
 package com.termux.shared.view;
 
-import android.os.Environment;
+import android.content.Context;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -9,12 +9,13 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.Locale;
 
 /**
  * Diagnostic probe for IME overlap issue.
- * Writes structured state logs to /sdcard/ime_probe.log with 1GB circular buffer.
+ * Writes structured state logs to the app-private files directory with a 1GB circular buffer.
  *
  * Log format: [timestamp] [event] key=value key=value ...
  * Events: LAYOUT, MEASURE, INSETS, LIFECYCLE, KEYBOARD, MARGIN
@@ -23,7 +24,7 @@ public final class ImeProbeLogger {
 
     private static final String TAG = "ImeProbe";
     private static final String LOG_FILE = "ime_probe.log";
-    private static final long MAX_LOG_SIZE = 1L * 1024 * 1024 * 1024; // 1GB
+    private static final long MAX_LOG_SIZE = 1L * 1024 * 1024 * 1024; // 1GB, including header
     private static final int HEADER_SIZE = 16; // Magic + version + head position
 
     private static final byte[] MAGIC = {(byte) 0x49, (byte) 0x4D, (byte) 0x45, (byte) 0x50}; // "IMEP"
@@ -33,7 +34,7 @@ public final class ImeProbeLogger {
     private final Object mLock = new Object();
     private RandomAccessFile mFile;
     private long mWritePos;
-    private boolean mEnabled;
+    private volatile boolean mEnabled;
     private final SimpleDateFormat mTimeFormat;
 
     private ImeProbeLogger() {
@@ -53,64 +54,75 @@ public final class ImeProbeLogger {
     }
 
     /**
-     * Initialize the log file. Call once from Application.onCreate() or Activity.onCreate().
+     * Initialize the log file under the calling application's private files directory.
      */
-    public void init() {
+    public void init(Context context) {
         synchronized (mLock) {
-            if (mFile != null) return;
+            if (mFile != null && mEnabled) return;
+
+            // A failed prior attempt must never pin an unusable handle and block a retry.
+            closeFileLocked();
+            mEnabled = false;
+            if (context == null) {
+                Log.w(TAG, "Cannot initialize probe log without a Context");
+                return;
+            }
+
+            RandomAccessFile file = null;
             try {
-                File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-                if (!dir.exists() && !dir.mkdirs()) {
-                    Log.w(TAG, "Cannot create log directory: " + dir);
+                File dir = context.getFilesDir();
+                if (dir == null || (!dir.exists() && !dir.mkdirs()) || !dir.isDirectory()) {
+                    Log.w(TAG, "Cannot access app-private log directory: " + dir);
                     return;
                 }
-                File logFile = new File(dir, LOG_FILE);
-                boolean isNew = !logFile.exists() || logFile.length() == 0;
 
-                mFile = new RandomAccessFile(logFile, "rw");
-                if (isNew) {
-                    // Initialize with header
-                    mFile.setLength(0);
-                    mFile.write(MAGIC);
-                    mFile.writeInt(VERSION);
-                    mFile.writeLong(HEADER_SIZE); // write position
-                    mWritePos = HEADER_SIZE;
-                } else {
-                    // Read existing header
-                    byte[] magic = new byte[4];
-                    mFile.readFully(magic);
-                    if (!java.util.Arrays.equals(magic, MAGIC)) {
-                        // Not our file, recreate
-                        mFile.setLength(0);
-                        mFile.write(MAGIC);
-                        mFile.writeInt(VERSION);
-                        mFile.writeLong(HEADER_SIZE);
-                        mWritePos = HEADER_SIZE;
-                    } else {
-                        int version = mFile.readInt();
-                        if (version != VERSION) {
-                            // Version mismatch, recreate
-                            mFile.setLength(0);
-                            mFile.seek(0);
-                            mFile.write(MAGIC);
-                            mFile.writeInt(VERSION);
-                            mFile.writeLong(HEADER_SIZE);
-                            mWritePos = HEADER_SIZE;
-                        } else {
-                            mWritePos = mFile.readLong();
-                            if (mWritePos < HEADER_SIZE || mWritePos >= MAX_LOG_SIZE) {
-                                mWritePos = HEADER_SIZE;
-                            }
-                        }
-                    }
-                }
+                File logFile = new File(dir, LOG_FILE);
+                file = new RandomAccessFile(logFile, "rw");
+                initializeFile(file);
+
+                mFile = file;
+                file = null;
                 mEnabled = true;
                 log("PROBE", "initialized", "file=" + logFile.getAbsolutePath(), "pos=" + mWritePos);
-            } catch (IOException e) {
+            } catch (IOException | SecurityException e) {
+                closeQuietly(file);
+                disableLocked();
                 Log.e(TAG, "Failed to init probe log", e);
-                mEnabled = false;
             }
         }
+    }
+
+    private void initializeFile(RandomAccessFile file) throws IOException {
+        long fileLength = file.length();
+        if (fileLength == 0) {
+            resetFile(file);
+            return;
+        }
+        if (fileLength < HEADER_SIZE || fileLength > MAX_LOG_SIZE) {
+            throw new IOException("Invalid probe log length " + fileLength + "; preserving existing file");
+        }
+
+        file.seek(0);
+        byte[] magic = new byte[MAGIC.length];
+        file.readFully(magic);
+        int version = file.readInt();
+        long savedWritePos = file.readLong();
+        if (!Arrays.equals(magic, MAGIC) || version != VERSION
+            || savedWritePos < HEADER_SIZE || savedWritePos > MAX_LOG_SIZE || savedWritePos > fileLength) {
+            throw new IOException("Invalid probe log header; preserving existing file");
+        }
+
+        mWritePos = savedWritePos;
+        file.seek(mWritePos);
+    }
+
+    private void resetFile(RandomAccessFile file) throws IOException {
+        file.setLength(0);
+        file.seek(0);
+        file.write(MAGIC);
+        file.writeInt(VERSION);
+        file.writeLong(HEADER_SIZE);
+        mWritePos = HEADER_SIZE;
     }
 
     /**
@@ -119,7 +131,7 @@ public final class ImeProbeLogger {
     public void log(String event, String... kvs) {
         if (!mEnabled) return;
         synchronized (mLock) {
-            if (mFile == null) return;
+            if (!mEnabled || mFile == null) return;
             try {
                 StringBuilder sb = new StringBuilder(256);
                 sb.append('[').append(mTimeFormat.format(new Date())).append(']');
@@ -130,22 +142,53 @@ public final class ImeProbeLogger {
                 sb.append('\n');
 
                 byte[] data = sb.toString().getBytes(StandardCharsets.UTF_8);
-                long remaining = MAX_LOG_SIZE - mWritePos;
-                if (data.length > remaining) {
-                    // Wrap around
-                    mWritePos = HEADER_SIZE;
-                    mFile.seek(mWritePos);
+                long maxRecordSize = MAX_LOG_SIZE - HEADER_SIZE;
+                if (data.length > maxRecordSize) {
+                    Log.w(TAG, "Skipping oversized probe record: bytes=" + data.length);
+                    return;
+                }
+
+                long writePos = mWritePos;
+                if (writePos < HEADER_SIZE || writePos > MAX_LOG_SIZE
+                    || data.length > MAX_LOG_SIZE - writePos) {
+                    // Normal writes already start at mWritePos; seek only when wrapping or repairing.
+                    writePos = HEADER_SIZE;
+                    mFile.seek(writePos);
                 }
 
                 mFile.write(data);
-                mWritePos += data.length;
-                // Update header position
+                long newWritePos = writePos + data.length;
+
+                // The header update temporarily moves the file pointer into the header. Restore the
+                // append head before publishing it so the next caller cannot overwrite old records.
                 mFile.seek(MAGIC.length + 4);
-                mFile.writeLong(mWritePos);
+                mFile.writeLong(newWritePos);
+                mFile.seek(newWritePos);
+                mWritePos = newWritePos;
             } catch (IOException e) {
-                // Silently fail - don't crash the app for diagnostics
-                mEnabled = false;
+                Log.e(TAG, "Failed to write probe log; disabling until reinitialized", e);
+                disableLocked();
             }
+        }
+    }
+
+    private void disableLocked() {
+        mEnabled = false;
+        closeFileLocked();
+    }
+
+    private void closeFileLocked() {
+        RandomAccessFile file = mFile;
+        mFile = null;
+        if (file != null) closeQuietly(file);
+    }
+
+    private void closeQuietly(RandomAccessFile file) {
+        if (file == null) return;
+        try {
+            file.close();
+        } catch (IOException e) {
+            Log.w(TAG, "Failed to close probe log", e);
         }
     }
 
@@ -218,13 +261,7 @@ public final class ImeProbeLogger {
 
     public void shutdown() {
         synchronized (mLock) {
-            if (mFile != null) {
-                try {
-                    mFile.close();
-                } catch (IOException ignored) {}
-                mFile = null;
-            }
-            mEnabled = false;
+            disableLocked();
         }
     }
 
