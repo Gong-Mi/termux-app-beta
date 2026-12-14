@@ -91,7 +91,7 @@ final class GestureAndScaleRecognizer {
     public void onTouchEvent(MotionEvent event) {
         mGestureDetector.onTouchEvent(event);
         mScaleDetector.onTouchEvent(event);
-        switch (event.getAction()) {
+        switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 isAfterLongPress = false;
                 break;
@@ -101,6 +101,9 @@ final class GestureAndScaleRecognizer {
                     // want to move the cursor when lifting finger after a long press.
                     mListener.onUp(event);
                 }
+                break;
+            case MotionEvent.ACTION_CANCEL:
+                isAfterLongPress = false;
                 break;
         }
     }

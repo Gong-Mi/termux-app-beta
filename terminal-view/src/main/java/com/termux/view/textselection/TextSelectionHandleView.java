@@ -206,7 +206,7 @@ public class TextSelectionHandleView extends View {
         if (!mIsDragging && !force) {
             return;
         }
-        long millis = SystemClock.currentThreadTimeMillis();
+        long millis = SystemClock.uptimeMillis();
         if (millis - mLastTime < 50 && !force) {
             return;
         }
@@ -214,9 +214,9 @@ public class TextSelectionHandleView extends View {
 
         final TerminalView hostView = terminalView;
         final int left = hostView.getLeft();
-        final int right = hostView.getWidth();
+        final int right = left + hostView.getWidth();
         final int top = hostView.getTop();
-        final int bottom = hostView.getHeight();
+        final int bottom = top + hostView.getHeight();
 
         if (mTempRect == null) {
             mTempRect = new Rect();

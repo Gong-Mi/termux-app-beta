@@ -72,7 +72,7 @@ public class TermuxTerminalExtraKeys extends TerminalExtraKeys {
                 mExtraKeysInfo = new ExtraKeysInfo(TermuxPropertyConstants.DEFAULT_IVALUE_EXTRA_KEYS, TermuxPropertyConstants.DEFAULT_IVALUE_EXTRA_KEYS_STYLE, ExtraKeysConstants.CONTROL_CHARS_ALIASES);
             } catch (JSONException e2) {
                 Logger.showToast(mActivity, "Can't create default extra keys",true);
-                Logger.logStackTraceWithMessage(LOG_TAG, "Could create default extra keys: ", e);
+                Logger.logStackTraceWithMessage(LOG_TAG, "Could not create default extra keys: ", e2);
                 mExtraKeysInfo = null;
             }
         }
@@ -89,19 +89,25 @@ public class TermuxTerminalExtraKeys extends TerminalExtraKeys {
             if(mTermuxTerminalViewClient != null)
                 mTermuxTerminalViewClient.onToggleSoftKeyboardRequest();
         } else if ("DRAWER".equals(key)) {
-            DrawerLayout drawerLayout = mTermuxTerminalViewClient.getActivity().getDrawer();
-            if (drawerLayout.isDrawerOpen(Gravity.LEFT))
-                drawerLayout.closeDrawer(Gravity.LEFT);
-            else
-                drawerLayout.openDrawer(Gravity.LEFT);
+            if (mTermuxTerminalViewClient != null && mTermuxTerminalViewClient.getActivity() != null) {
+                DrawerLayout drawerLayout = mTermuxTerminalViewClient.getActivity().getDrawer();
+                if (drawerLayout != null) {
+                    if (drawerLayout.isDrawerOpen(Gravity.LEFT))
+                        drawerLayout.closeDrawer(Gravity.LEFT);
+                    else
+                        drawerLayout.openDrawer(Gravity.LEFT);
+                }
+            }
         } else if ("PASTE".equals(key)) {
             if(mTermuxTerminalSessionActivityClient != null)
                 mTermuxTerminalSessionActivityClient.onPasteTextFromClipboard(null);
         }  else if ("SCROLL".equals(key)) {
-            TerminalView terminalView = mTermuxTerminalViewClient.getActivity().getTerminalView();
-            TerminalSession session = terminalView != null ? terminalView.getTermSession() : null;
-            if (session != null)
-                session.requestToggleAutoScrollDisabled();
+            if (mTermuxTerminalViewClient != null && mTermuxTerminalViewClient.getActivity() != null) {
+                TerminalView terminalView = mTermuxTerminalViewClient.getActivity().getTerminalView();
+                TerminalSession session = terminalView != null ? terminalView.getTermSession() : null;
+                if (session != null)
+                    session.requestToggleAutoScrollDisabled();
+            }
         } else {
             super.onTerminalExtraKeyButtonClick(view, key, ctrlDown, altDown, shiftDown, fnDown);
         }
