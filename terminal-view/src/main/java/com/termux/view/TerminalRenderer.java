@@ -233,9 +233,9 @@ public final class TerminalRenderer {
         boolean lastRunInsideSelection = false;
         int lastRunStartColumn = -1;
         int lastRunStartIndex = 0;
-        boolean lastRunFontWidthMismatch = false;
+        boolean lastRunIsolated = false;
         boolean lastRunHasNonSpace = false;
-        int lastRunBlockChar = -1;
+        int lastRunBlockChar = 0;
         int currentCharIndex = 0;
         float measuredWidthForRun = 0.f;
 
@@ -247,6 +247,7 @@ public final class TerminalRenderer {
             final int codePointWcWidth;
             final float measuredCodePointWidth;
             final boolean fontWidthMismatch;
+            int blockChar = 0;
 
             if (charAtIndex >= 0x20 && charAtIndex < 127) {
                 charsForCodePoint = 1;
@@ -255,12 +256,9 @@ public final class TerminalRenderer {
                 measuredCodePointWidth = asciiMeasures[charAtIndex];
                 fontWidthMismatch = asciiWidthMismatch[charAtIndex];
             } else if (charAtIndex == 0x2580 || charAtIndex == 0x2584 || charAtIndex == 0x2588) {
-                // Block elements are painted as cell rectangles by drawTextRun's
-                // fast path, never as glyphs. Their advance must not be taken from
-                // the font: a missing or non-matching block glyph otherwise makes
-                // fontWidthMismatch split every cell into its own run. Treat them
-                // as one cell with the renderer's fixed width so uniform block rows
-                // coalesce into one rect pair.
+                // Only a homogeneous block run can use the cell-rectangle path.
+                // If it needs glyphs instead, drawTextRun measures the styled text.
+                blockChar = charAtIndex;
                 charsForCodePoint = 1;
                 codePoint = charAtIndex;
                 codePointWcWidth = 1;
@@ -281,7 +279,18 @@ public final class TerminalRenderer {
             final boolean insideSelection = column >= selx1 && column <= selx2;
             final long style = lineObject.getStyle(column);
 
-            if (style != lastRunStyle || insideCursor != lastRunInsideCursor || insideSelection != lastRunInsideSelection || fontWidthMismatch || lastRunFontWidthMismatch) {
+            // Keep a combining sequence attached to its base. A marked block must
+            // fall back to text without pulling adjacent plain blocks into its run.
+            final int baseEnd = currentCharIndex + charsForCodePoint;
+            int nextIndex = baseEnd;
+            while (nextIndex < charsUsedInLine && (line[nextIndex] < 0x20 || line[nextIndex] >= 0x7f)
+                    && WcWidth.width(line, nextIndex) <= 0) {
+                nextIndex += Character.isHighSurrogate(line[nextIndex]) ? 2 : 1;
+            }
+            final boolean hasCombining = nextIndex != baseEnd;
+            final boolean isolateCell = fontWidthMismatch || (blockChar != 0 && hasCombining);
+            if (style != lastRunStyle || insideCursor != lastRunInsideCursor || insideSelection != lastRunInsideSelection
+                    || blockChar != lastRunBlockChar || isolateCell || lastRunIsolated) {
                 if (column == 0) {
                     // Skip first column as there is nothing to draw, just record the current style.
                 } else {
@@ -300,38 +309,15 @@ public final class TerminalRenderer {
                 lastRunInsideSelection = insideSelection;
                 lastRunStartColumn = column;
                 lastRunStartIndex = currentCharIndex;
-                lastRunFontWidthMismatch = fontWidthMismatch;
+                lastRunIsolated = isolateCell;
                 lastRunHasNonSpace = false;
-                lastRunBlockChar = -1;
+                lastRunBlockChar = blockChar;
             }
 
-            if (codePoint != ' ') {
-                lastRunHasNonSpace = true;
-                if (codePoint == 0x2580 || codePoint == 0x2584 || codePoint == 0x2588) {
-                    if (lastRunBlockChar == -1) lastRunBlockChar = codePoint;
-                    else if (lastRunBlockChar != codePoint) lastRunBlockChar = 0;
-                } else {
-                    lastRunBlockChar = 0;
-                }
-            } else {
-                lastRunBlockChar = 0;
-            }
-
+            if (codePoint != ' ' || hasCombining) lastRunHasNonSpace = true;
             measuredWidthForRun += measuredCodePointWidth;
             column += codePointWcWidth;
-            currentCharIndex += charsForCodePoint;
-            if (currentCharIndex < charsUsedInLine) {
-                char nextChar = line[currentCharIndex];
-                if (nextChar < 0x20 || nextChar >= 0x7f) {
-                    while (currentCharIndex < charsUsedInLine && WcWidth.width(line, currentCharIndex) <= 0) {
-                        // Eat combining chars so that they are treated as part of the last non-combining code point,
-                        // instead of e.g. being considered inside the cursor in the next run.
-                        lastRunHasNonSpace = true;
-                        lastRunBlockChar = 0;
-                        currentCharIndex += Character.isHighSurrogate(line[currentCharIndex]) ? 2 : 1;
-                    }
-                }
-            }
+            currentCharIndex = nextIndex;
         }
 
         final int columnWidthSinceLastRun = columns - lastRunStartColumn;
@@ -423,7 +409,7 @@ public final class TerminalRenderer {
         // Fast path: uniform block-element runs (▀, ▄, █) without cursor or text decorations
         // are drawn as exact cell rectangles, bypassing Minikin shaping and the glyph atlas.
         // Concealed blocks use the ordinary full-cell background path below, like spaces.
-        if (runBlockChar > 0 && !invisible && cursor == 0 && !underline && !strikeThrough) {
+        if (runBlockChar != 0 && runWidthChars == runWidthColumns && !invisible && cursor == 0 && !underline && !strikeThrough) {
             long t1 = timingEnabled ? System.nanoTime() : 0L;
             if (timingEnabled) mRenderSteps.recordPaintSetupNanos(t1 - t0);
 
@@ -486,17 +472,25 @@ public final class TerminalRenderer {
         if (!invisible && (runHasNonSpace || underline || strikeThrough)) {
             if (dim) foreColor = applyDim(foreColor);
 
+            applyTextPaintState(bold, underline, italic, strikeThrough, foreColor);
             float textLeft = unscaledLeft;
-            mes = mes / mFontWidth;
             boolean savedMatrix = false;
-            if (Math.abs(mes - runWidthColumns) > 0.01) {
+            if (runBlockChar != 0) {
+                // Cursor, decorations or combining marks require real glyphs. The
+                // rectangle advance is not the advance of the fallback font.
+                mes = mTextPaint.measureText(text, startCharIndex, runWidthChars);
+                mRenderSteps.recordGlyphMeasureCall();
                 canvas.save();
+                canvas.clipRect(unscaledLeft, cellTop, unscaledRight, y);
+                savedMatrix = true;
+            }
+            mes /= mFontWidth;
+            if (mes > 0.f && Math.abs(mes - runWidthColumns) > 0.01) {
+                if (!savedMatrix) canvas.save();
                 canvas.scale(runWidthColumns / mes, 1.f);
                 textLeft *= mes / runWidthColumns;
                 savedMatrix = true;
             }
-
-            applyTextPaintState(bold, underline, italic, strikeThrough, foreColor);
 
             // The text alignment is the default Paint.Align.LEFT.
             mRenderSteps.recordDrawTextRunCall();
