@@ -674,34 +674,40 @@ public final class TerminalSession extends TerminalOutput {
         return mEmulator;
     }
 
-    /** @return whether mouse tracking is active, based on the latest frame or emulator. */
+    /** @return whether mouse tracking is active in the live emulator. */
     public boolean isMouseTrackingActive() {
-        TerminalModelFrame frame = mLatestFrame;
-        if (frame != null) return frame.mouseTrackingActive;
-        if (mEmulator == null) return false;
-        synchronized (mEmulator) {
-            return mEmulator.isMouseTrackingActive();
+        TerminalEmulator emulator = mEmulator;
+        if (emulator != null) {
+            synchronized (emulator) {
+                return emulator.isMouseTrackingActive();
+            }
         }
+        TerminalModelFrame frame = mLatestFrame;
+        return frame != null && frame.mouseTrackingActive;
     }
 
-    /** @return whether the alternate buffer is active. */
+    /** @return whether the alternate buffer is active in the live emulator. */
     public boolean isAlternateBufferActive() {
-        TerminalModelFrame frame = mLatestFrame;
-        if (frame != null) return frame.alternateBufferActive;
-        if (mEmulator == null) return false;
-        synchronized (mEmulator) {
-            return mEmulator.isAlternateBufferActive();
+        TerminalEmulator emulator = mEmulator;
+        if (emulator != null) {
+            synchronized (emulator) {
+                return emulator.isAlternateBufferActive();
+            }
         }
+        TerminalModelFrame frame = mLatestFrame;
+        return frame != null && frame.alternateBufferActive;
     }
 
-    /** @return whether auto-scroll is disabled. */
+    /** @return whether auto-scroll is disabled in the live emulator. */
     public boolean isAutoScrollDisabled() {
-        TerminalModelFrame frame = mLatestFrame;
-        if (frame != null) return frame.autoScrollDisabled;
-        if (mEmulator == null) return false;
-        synchronized (mEmulator) {
-            return mEmulator.isAutoScrollDisabled();
+        TerminalEmulator emulator = mEmulator;
+        if (emulator != null) {
+            synchronized (emulator) {
+                return emulator.isAutoScrollDisabled();
+            }
         }
+        TerminalModelFrame frame = mLatestFrame;
+        return frame != null && frame.autoScrollDisabled;
     }
 
     /** Toggle whether auto-scroll is disabled, serialized with parser worker updates. */
@@ -715,75 +721,88 @@ public final class TerminalSession extends TerminalOutput {
         }
     }
 
-    /** @return number of visible screen rows. */
+    /** @return number of visible screen rows in the live emulator. */
     public int getScreenRows() {
-        TerminalModelFrame frame = mLatestFrame;
-        if (frame != null) return frame.rows;
-        if (mEmulator == null) return 0;
-        synchronized (mEmulator) {
-            return mEmulator.mRows;
-        }
-    }
-
-    /** @return number of screen columns. */
-    public int getScreenColumns() {
-        TerminalModelFrame frame = mLatestFrame;
-        if (frame != null) return frame.columns;
-        if (mEmulator == null) return 0;
-        synchronized (mEmulator) {
-            return mEmulator.mColumns;
-        }
-    }
-
-    /** @return cursor column, or 0 if unavailable. */
-    public int getCursorCol() {
-        TerminalModelFrame frame = mLatestFrame;
-        if (frame != null) return frame.cursorCol;
-        if (mEmulator == null) return 0;
-        synchronized (mEmulator) {
-            return mEmulator.getCursorCol();
-        }
-    }
-
-    /** @return cursor row, or 0 if unavailable. */
-    public int getCursorRow() {
-        TerminalModelFrame frame = mLatestFrame;
-        if (frame != null) return frame.cursorRow;
-        if (mEmulator == null) return 0;
-        synchronized (mEmulator) {
-            return mEmulator.getCursorRow();
-        }
-    }
-
-    /** @return active rows (transcript + screen) from the latest frame or live emulator. */
-    public int getScreenActiveRows() {
-        TerminalModelFrame frame = mLatestFrame;
-        if (frame != null) return frame.activeTranscriptRows + frame.rows;
         TerminalEmulator emulator = mEmulator;
-        if (emulator == null) return 0;
-        synchronized (emulator) {
-            return emulator.getScreen().getActiveRows();
+        if (emulator != null) {
+            synchronized (emulator) {
+                return emulator.mRows;
+            }
         }
+        TerminalModelFrame frame = mLatestFrame;
+        return frame != null ? frame.rows : 0;
     }
 
-    /** @return current scroll counter from the latest frame or live emulator. */
+    /** @return number of screen columns in the live emulator. */
+    public int getScreenColumns() {
+        TerminalEmulator emulator = mEmulator;
+        if (emulator != null) {
+            synchronized (emulator) {
+                return emulator.mColumns;
+            }
+        }
+        TerminalModelFrame frame = mLatestFrame;
+        return frame != null ? frame.columns : 0;
+    }
+
+    /** @return cursor column in the live emulator, or 0 if unavailable. */
+    public int getCursorCol() {
+        TerminalEmulator emulator = mEmulator;
+        if (emulator != null) {
+            synchronized (emulator) {
+                return emulator.getCursorCol();
+            }
+        }
+        TerminalModelFrame frame = mLatestFrame;
+        return frame != null ? frame.cursorCol : 0;
+    }
+
+    /** @return cursor row in the live emulator, or 0 if unavailable. */
+    public int getCursorRow() {
+        TerminalEmulator emulator = mEmulator;
+        if (emulator != null) {
+            synchronized (emulator) {
+                return emulator.getCursorRow();
+            }
+        }
+        TerminalModelFrame frame = mLatestFrame;
+        return frame != null ? frame.cursorRow : 0;
+    }
+
+    /** @return active rows (transcript + screen) in the live emulator. */
+    public int getScreenActiveRows() {
+        TerminalEmulator emulator = mEmulator;
+        if (emulator != null) {
+            synchronized (emulator) {
+                return emulator.getScreen().getActiveRows();
+            }
+        }
+        TerminalModelFrame frame = mLatestFrame;
+        return frame != null ? frame.activeTranscriptRows + frame.rows : 0;
+    }
+
+    /** @return current scroll counter in the live emulator. */
     public int getScrollCounter() {
-        TerminalModelFrame frame = mLatestFrame;
-        if (frame != null) return frame.scrollCounter;
-        if (mEmulator == null) return 0;
-        synchronized (mEmulator) {
-            return mEmulator.getScrollCounter();
+        TerminalEmulator emulator = mEmulator;
+        if (emulator != null) {
+            synchronized (emulator) {
+                return emulator.getScrollCounter();
+            }
         }
+        TerminalModelFrame frame = mLatestFrame;
+        return frame != null ? frame.scrollCounter : 0;
     }
 
-    /** @return cumulative scroll rows from the latest frame or live emulator. */
+    /** @return cumulative scroll rows in the live emulator. */
     public long getCumulativeScrollRows() {
-        TerminalModelFrame frame = mLatestFrame;
-        if (frame != null) return frame.cumulativeScrollRows;
-        if (mEmulator == null) return 0;
-        synchronized (mEmulator) {
-            return mEmulator.getCumulativeScrollRows();
+        TerminalEmulator emulator = mEmulator;
+        if (emulator != null) {
+            synchronized (emulator) {
+                return emulator.getCumulativeScrollRows();
+            }
         }
+        TerminalModelFrame frame = mLatestFrame;
+        return frame != null ? frame.cumulativeScrollRows : 0;
     }
 
     /** Clear the scroll counter, serialized with parser worker updates. */
@@ -824,66 +843,76 @@ public final class TerminalSession extends TerminalOutput {
         }
     }
 
-    /** @return a transcript string of the latest frame's visible screen, or empty if unavailable. */
+    /** @return a transcript string of the live screen, or empty if unavailable. */
     public CharSequence getScreenTranscriptText() {
-        TerminalModelFrame frame = mLatestFrame;
-        if (frame != null) return frame.screen.getTranscriptText();
-        if (mEmulator == null) return "";
-        synchronized (mEmulator) {
-            return mEmulator.getScreen().getTranscriptText();
+        TerminalEmulator emulator = mEmulator;
+        if (emulator != null) {
+            synchronized (emulator) {
+                return emulator.getScreen().getTranscriptText();
+            }
         }
+        TerminalModelFrame frame = mLatestFrame;
+        return frame != null ? frame.screen.getTranscriptText() : "";
     }
 
-    /** @return whether the cursor is enabled in the latest frame or live emulator. */
+    /** @return whether the cursor is enabled in the live emulator. */
     public boolean isCursorEnabled() {
+        TerminalEmulator emulator = mEmulator;
+        if (emulator != null) {
+            synchronized (emulator) {
+                return emulator.isCursorEnabled();
+            }
+        }
         TerminalModelFrame frame = mLatestFrame;
-        if (frame != null) {
-            return frame.cursorEnabled;
-        }
-        if (mEmulator == null) return false;
-        synchronized (mEmulator) {
-            return mEmulator.isCursorEnabled();
-        }
+        return frame != null && frame.cursorEnabled;
     }
 
-    /** @return active transcript rows. */
+    /** @return active transcript rows in the live emulator. */
     public int getActiveTranscriptRows() {
-        TerminalModelFrame frame = mLatestFrame;
-        if (frame != null) return frame.activeTranscriptRows;
-        if (mEmulator == null) return 0;
-        synchronized (mEmulator) {
-            return mEmulator.getScreen().getActiveTranscriptRows();
+        TerminalEmulator emulator = mEmulator;
+        if (emulator != null) {
+            synchronized (emulator) {
+                return emulator.getScreen().getActiveTranscriptRows();
+            }
         }
+        TerminalModelFrame frame = mLatestFrame;
+        return frame != null ? frame.activeTranscriptRows : 0;
     }
 
-    /** @return cursor-keys application mode, or false if unavailable. */
+    /** @return cursor-keys application mode in the live emulator, or false if unavailable. */
     public boolean isCursorKeysApplicationMode() {
-        TerminalModelFrame frame = mLatestFrame;
-        if (frame != null) return frame.cursorKeysApplicationMode;
-        if (mEmulator == null) return false;
-        synchronized (mEmulator) {
-            return mEmulator.isCursorKeysApplicationMode();
+        TerminalEmulator emulator = mEmulator;
+        if (emulator != null) {
+            synchronized (emulator) {
+                return emulator.isCursorKeysApplicationMode();
+            }
         }
+        TerminalModelFrame frame = mLatestFrame;
+        return frame != null && frame.cursorKeysApplicationMode;
     }
 
-    /** @return keypad application mode, or false if unavailable. */
+    /** @return keypad application mode in the live emulator, or false if unavailable. */
     public boolean isKeypadApplicationMode() {
-        TerminalModelFrame frame = mLatestFrame;
-        if (frame != null) return frame.keypadApplicationMode;
-        if (mEmulator == null) return false;
-        synchronized (mEmulator) {
-            return mEmulator.isKeypadApplicationMode();
+        TerminalEmulator emulator = mEmulator;
+        if (emulator != null) {
+            synchronized (emulator) {
+                return emulator.isKeypadApplicationMode();
+            }
         }
+        TerminalModelFrame frame = mLatestFrame;
+        return frame != null && frame.keypadApplicationMode;
     }
 
-    /** @return a copy of the current color palette, or null if unavailable. */
+    /** @return a copy of the live color palette, or null if unavailable. */
     public int[] getCurrentColors() {
-        TerminalModelFrame frame = mLatestFrame;
-        if (frame != null) return frame.copyPalette();
-        if (mEmulator == null) return null;
-        synchronized (mEmulator) {
-            return Arrays.copyOf(mEmulator.mColors.mCurrentColors, mEmulator.mColors.mCurrentColors.length);
+        TerminalEmulator emulator = mEmulator;
+        if (emulator != null) {
+            synchronized (emulator) {
+                return Arrays.copyOf(emulator.mColors.mCurrentColors, emulator.mColors.mCurrentColors.length);
+            }
         }
+        TerminalModelFrame frame = mLatestFrame;
+        return frame != null ? frame.copyPalette() : null;
     }
 
     /** @return the word at the given column/row, or null if unavailable. */
