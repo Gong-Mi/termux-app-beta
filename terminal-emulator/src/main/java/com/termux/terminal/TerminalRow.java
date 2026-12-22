@@ -246,6 +246,7 @@ public final class TerminalRow {
         Arrays.fill(mStyle, style);
         mSpaceUsed = (short) mColumns;
         mHasNonOneWidthOrSurrogateChars = false;
+        mLineWrap = false;
         invalidateScanCaches();
     }
 
