@@ -125,10 +125,15 @@ public class TextSelectionCursorController implements CursorController {
                     // Expand to the word returned by the session. We keep the original tap column
                     // centred by extending both sides as evenly as possible; this is a best-effort
                     // fallback until the first render frame arrives.
-                    int wordLen = word.length();
-                    int left = Math.max(0, mSelX1 - wordLen / 2);
+                    int wordWidth = 0;
+                    for (int i = 0; i < word.length();) {
+                        int codePoint = Character.codePointAt(word, i);
+                        wordWidth += Math.max(0, WcWidth.width(codePoint));
+                        i += Character.charCount(codePoint);
+                    }
+                    int left = Math.max(0, mSelX1 - wordWidth / 2);
                     mSelX1 = left;
-                    mSelX2 = Math.min(columns - 1, left + wordLen - 1);
+                    mSelX2 = Math.min(columns - 1, left + wordWidth - 1);
                     return;
                 }
             }
