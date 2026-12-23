@@ -387,6 +387,10 @@ public class TextSelectionCursorController implements CursorController {
     public void decrementYTextSelectionCursors(int decrement) {
         mSelY1 -= decrement;
         mSelY2 -= decrement;
+        // The viewport the selection is drawn against has shifted by the same amount; keep the
+        // ActionMode anchor on the rows the user selected instead of the viewport at selection
+        // start (D-004).
+        mSelectionRenderedTopRow = terminalView.getRenderedViewportTopRow();
     }
 
     public boolean onTouchEvent(MotionEvent event) {
