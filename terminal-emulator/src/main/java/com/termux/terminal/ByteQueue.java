@@ -20,6 +20,24 @@ final class ByteQueue {
         notifyAll();
     }
 
+    /**
+     * Atomically take all currently queued bytes and seal the queue. Any producer that
+     * was waiting for space is woken and must observe the closed state rather than append
+     * data after the consumer's final drain.
+     */
+    synchronized byte[] drainAndClose() {
+        byte[] drained = new byte[mStoredBytes];
+        int firstRun = Math.min(mStoredBytes, mBuffer.length - mHead);
+        if (firstRun > 0) System.arraycopy(mBuffer, mHead, drained, 0, firstRun);
+        int secondRun = mStoredBytes - firstRun;
+        if (secondRun > 0) System.arraycopy(mBuffer, 0, drained, firstRun, secondRun);
+        mHead = 0;
+        mStoredBytes = 0;
+        mOpen = false;
+        notifyAll();
+        return drained;
+    }
+
     public synchronized boolean hasData() {
         return mStoredBytes > 0;
     }

@@ -540,13 +540,31 @@ public final class TerminalParserWorker {
     }
 
     private void processFinish(int exitCode) {
-        // Drain any input still queued before closing the PTY file descriptor.
+        // The first drain gets queued output into the emulator and releases a PTY reader
+        // blocked on a full queue. Let that reader finish publishing any bytes it already
+        // read; its queue-write/finally path does not acquire the emulator monitor held by
+        // processCommand, so this bounded wait cannot form a lock cycle.
         while (!mStopped) {
             int toRead = mReceiveBuffer.length;
             int read = mInputQueue.read(mReceiveBuffer, 0, toRead, false);
             if (read <= 0) break;
             mEmulator.append(mReceiveBuffer, read);
             mMetrics.recordInputBytes(read);
+        }
+        if (mSession != null) {
+            mSession.awaitProcessReaderFinished(TerminalSession.PROCESS_READER_QUEUE_FINISH_WAIT_MILLIS);
+        }
+
+        // Final extraction and close are one ByteQueue monitor transaction. A write that
+        // acquired the monitor first is included here; every later writer is woken and
+        // refused, so no accepted byte can land behind the final drain.
+        byte[] finalInput = mInputQueue.drainAndClose();
+        for (int offset = 0; offset < finalInput.length; ) {
+            int count = Math.min(mReceiveBuffer.length, finalInput.length - offset);
+            System.arraycopy(finalInput, offset, mReceiveBuffer, 0, count);
+            mEmulator.append(mReceiveBuffer, count);
+            mMetrics.recordInputBytes(count);
+            offset += count;
         }
 
         if (mSession != null) mSession.cleanupResources(exitCode);

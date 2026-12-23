@@ -17,6 +17,8 @@ import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -37,6 +39,8 @@ public final class TerminalSession extends TerminalOutput {
     private static final int MSG_PROCESS_READER_TIMEOUT = 6;
 
     private static final long PROCESS_READER_FINISH_GRACE_MILLIS = 2000;
+    /** Bound the extra wait for PTY-reader bytes already read but not yet published. */
+    static final long PROCESS_READER_QUEUE_FINISH_WAIT_MILLIS = 500;
 
     public final String mHandle = UUID.randomUUID().toString();
 
@@ -97,6 +101,9 @@ public final class TerminalSession extends TerminalOutput {
 
     /** Set on the main thread when the post-exit reader grace period expires. */
     private volatile boolean mProcessReaderStopRequested;
+    /** Published by the PTY reader only after its last queue write has returned. */
+    private volatile boolean mProcessReaderFinished;
+    private final CountDownLatch mProcessReaderFinishedLatch = new CountDownLatch(1);
 
     /** Java-side owners for the duplicated PTY descriptors. */
     private final PtyStreamGate mPtyGate = new PtyStreamGate();
@@ -445,10 +452,20 @@ public final class TerminalSession extends TerminalOutput {
                                 int read = readPtyNonblocking(inputDescriptor, buffer);
                                 if (read <= 0) return;
                                 if (mProcessReaderStopRequested) return;
-                                if (!mProcessToTerminalIOQueue.write(buffer, 0, read)) return;
+                                if (!mProcessToTerminalIOQueue.write(buffer, 0, read)) {
+                                    try {
+                                        Logger.logWarn(mClient, LOG_TAG,
+                                            "event=PTY_READER_WRITE_REJECTED session=" + mHandle
+                                                + " writeRequestBytes=" + read);
+                                    } catch (Throwable loggingError) {
+                                        TerminalFailureUtils.rethrowFatal(loggingError);
+                                    }
+                                    return;
+                                }
                                 mParserWorker.requestAppend();
                             }
                         } finally {
+                            markProcessReaderFinished();
                             mMainThreadHandler.sendEmptyMessage(MSG_PROCESS_READER_FINISHED);
                         }
                     }
@@ -1023,6 +1040,27 @@ public final class TerminalSession extends TerminalOutput {
         }
         if (signalError != null)
             TerminalFailureUtils.log(mClient, LOG_TAG, "Failed sending SIGKILL", signalError);
+    }
+
+    /**
+     * Publish that the PTY reader has returned from its final queue write. This runs
+     * before the main-thread completion message so FINISH can wait without depending
+     * on the handler's scheduling.
+     */
+    void markProcessReaderFinished() {
+        mProcessReaderFinished = true;
+        mProcessReaderFinishedLatch.countDown();
+    }
+
+    /** Wait for the reader's final write to settle, without taking the emulator lock. */
+    boolean awaitProcessReaderFinished(long timeoutMillis) {
+        if (mProcessReaderFinished) return true;
+        try {
+            return mProcessReaderFinishedLatch.await(timeoutMillis, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return mProcessReaderFinished;
+        }
     }
 
     /** Cleanup resources after process exit (or failure before a process was started). */
