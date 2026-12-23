@@ -295,7 +295,7 @@ public class TextSelectionCursorController implements CursorController {
                 // start/end, not where the scroll target is heading (issue #39).
                 int topRow = frame.topRow;
 
-                if (mSelY1 <= topRow) {
+                if (mSelY1 < topRow) {
                     topRow--;
                     if (topRow < -scrollRows) {
                         topRow = -scrollRows;
@@ -336,7 +336,7 @@ public class TextSelectionCursorController implements CursorController {
                     if (topRow < -scrollRows) {
                         topRow = -scrollRows;
                     }
-                } else if (mSelY2 >= topRow + rows) {
+                } else if (mSelY2 >= topRow + rows - 1) {
                     topRow++;
                     if (topRow > 0) {
                         topRow = 0;
