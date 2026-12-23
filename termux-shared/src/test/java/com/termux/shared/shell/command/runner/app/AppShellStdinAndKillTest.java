@@ -93,6 +93,15 @@ public class AppShellStdinAndKillTest {
         @Override public void destroy() { destroyCalls++; }
     }
 
+    private static final class NoPidProcess extends Process {
+        @Override public OutputStream getOutputStream() { return new ByteArrayOutputStream(); }
+        @Override public InputStream getInputStream() { return new ByteArrayInputStream(new byte[0]); }
+        @Override public InputStream getErrorStream() { return new ByteArrayInputStream(new byte[0]); }
+        @Override public int waitFor() { return 0; }
+        @Override public int exitValue() { return 0; }
+        @Override public void destroy() { }
+    }
+
     @Before
     public void resetOsRecorder() {
         RecordingOs.reset();
@@ -159,5 +168,18 @@ public class AppShellStdinAndKillTest {
         newAppShell(preExecutionProcess, preExecutionCommand).killIfExecuting(context, false);
         assertEquals("a command not previously executing must not be killed", callsAfterExecutingCommand,
             RecordingOs.killCalls);
+    }
+
+    @Test
+    public void killDoesNotSignalWhenPidCannotBeRead() throws Exception {
+        NoPidProcess process = new NoPidProcess();
+        assertEquals("the controlled process must trigger the documented reflection fallback",
+            -1, com.termux.shared.shell.ShellUtils.getPid(process));
+        AppShell appShell = newAppShell(process, new ExecutionCommand());
+
+        appShell.kill();
+
+        assertEquals("PID lookup failure must not signal the process group or other processes",
+            0, RecordingOs.killCalls);
     }
 }

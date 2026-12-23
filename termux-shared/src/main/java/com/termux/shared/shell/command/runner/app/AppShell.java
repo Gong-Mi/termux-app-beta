@@ -286,6 +286,11 @@ public final class AppShell {
      */
     public void kill() {
         int pid = ShellUtils.getPid(mProcess);
+        if (pid <= 0) {
+            Logger.logWarn(LOG_TAG, "Not sending SIGKILL to \"" + mExecutionCommand.getCommandIdAndLabelLogString()
+                + "\" AppShell because process PID is invalid or unavailable: " + pid);
+            return;
+        }
         try {
             // Send SIGKILL to process
             Os.kill(pid, OsConstants.SIGKILL);
