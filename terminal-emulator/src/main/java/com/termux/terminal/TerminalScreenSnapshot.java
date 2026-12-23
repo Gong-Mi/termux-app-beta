@@ -173,7 +173,7 @@ public final class TerminalScreenSnapshot {
             boolean rowLineWrap = lineObject.isLineWrapped();
             if (rowLineWrap && x2 == columns) {
                 // If the line was wrapped, we shouldn't lose trailing space.
-                lastPrintingCharIndex = x2Index - 1;
+                lastPrintingCharIndex = Math.min(x2Index, lineObject.getLineWrapTextEnd()) - 1;
             } else {
                 for (i = x1Index; i < x2Index; ++i) {
                     char c = line[i];

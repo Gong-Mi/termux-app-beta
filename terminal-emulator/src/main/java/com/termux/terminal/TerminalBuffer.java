@@ -141,7 +141,7 @@ public final class TerminalBuffer {
             boolean rowLineWrap = getLineWrap(row);
             if (rowLineWrap && x2 == columns) {
                 // If the line was wrapped, we shouldn't lose trailing space:
-                lastPrintingCharIndex = x2Index - 1;
+                lastPrintingCharIndex = Math.min(x2Index, lineObject.getLineWrapTextEnd()) - 1;
             } else {
                 for (i = x1Index; i < x2Index; ++i) {
                     char c = line[i];
@@ -241,8 +241,15 @@ public final class TerminalBuffer {
     }
 
     public void setLineWrap(int row) {
-        mLines[externalToInternalRow(row)].mLineWrap = true;
+        TerminalRow line = mLines[externalToInternalRow(row)];
+        line.mLineWrap = true;
+        line.setLineWrapTextEnd(line.getSpaceUsed());
         markRowsDirty(externalToInternalRow(row), externalToInternalRow(row));
+    }
+
+    private void setLineWrap(int row, int textEndColumn) {
+        setLineWrap(row);
+        mLines[externalToInternalRow(row)].setLineWrapTextEndColumn(textEndColumn);
     }
 
     public boolean getLineWrap(int row) {
@@ -357,19 +364,33 @@ public final class TerminalBuffer {
                 }
 
                 int lastNonSpaceIndex = 0;
+                int currentOldCol = 0;
                 boolean justToCursor = false;
                 if (cursorAtThisRow || oldLine.mLineWrap) {
                     // Take the whole line, either because of cursor on it, or if line wrapping.
                     lastNonSpaceIndex = oldLine.getSpaceUsed();
                     if (cursorAtThisRow) justToCursor = true;
                 } else {
-                    for (int i = 0; i < oldLine.getSpaceUsed(); i++)
-                        // NEWLY INTRODUCED BUG! Should not index oldLine.mStyle with char indices
-                        if (oldLine.mText[i] != ' '/* || oldLine.mStyle[i] != currentStyle */)
-                            lastNonSpaceIndex = i + 1;
+                    for (int i = 0; i < oldLine.getSpaceUsed(); ) {
+                        int codePoint;
+                        char c = oldLine.mText[i++];
+                        if (Character.isHighSurrogate(c)) {
+                            codePoint = Character.toCodePoint(c, oldLine.mText[i++]);
+                        } else {
+                            codePoint = c;
+                        }
+                        int displayWidth = WcWidth.width(codePoint);
+                        int styleColumn = displayWidth <= 0 && currentOldCol > 0
+                            ? currentOldCol - 1 : currentOldCol;
+                        if (codePoint != ' ' || oldLine.getStyle(styleColumn) != currentStyle)
+                            lastNonSpaceIndex = i;
+                        if (displayWidth > 0) currentOldCol += displayWidth;
+                    }
                 }
 
-                int currentOldCol = 0;
+                // The style-aware extent scan uses the old column only to decide where copying ends.
+                // Reflow itself must start again at the source row's first column.
+                currentOldCol = 0;
                 long styleAtCol = 0;
                 for (int i = 0; i < lastNonSpaceIndex; i++) {
                     // Note that looping over java character, not cells.
@@ -381,7 +402,7 @@ public final class TerminalBuffer {
 
                     // Line wrap as necessary:
                     if (currentOutputExternalColumn + displayWidth > mColumns) {
-                        setLineWrap(currentOutputExternalRow);
+                        setLineWrap(currentOutputExternalRow, currentOutputExternalColumn);
                         if (currentOutputExternalRow == mScreenRows - 1) {
                             if (newCursorPlaced) newCursorRow--;
                             scrollDownOneLine(0, mScreenRows, currentStyle);

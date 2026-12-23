@@ -45,6 +45,8 @@ public final class TerminalRow {
     private short mSpaceUsed;
     /** If this row has been line wrapped due to text output at the end of line. */
     boolean mLineWrap;
+    /** Character index through which a wrapped row contains actual text; -1 means use all current text. */
+    private int mLineWrapTextEnd = -1;
     /** The style bits of each cell in the row. See {@link TextStyle}. */
     final long[] mStyle;
     /** If this row might contain chars with width != 1, used for deactivating fast path */
@@ -148,6 +150,19 @@ public final class TerminalRow {
         return mSpaceUsed;
     }
 
+    int getLineWrapTextEnd() {
+        return mLineWrapTextEnd < 0 ? getSpaceUsed() : Math.min(mLineWrapTextEnd, getSpaceUsed());
+    }
+
+    void setLineWrapTextEnd(int charIndex) {
+        mLineWrapTextEnd = Math.max(0, Math.min(getSpaceUsed(), charIndex));
+    }
+
+    void setLineWrapTextEndColumn(int column) {
+        if (column < 0 || column > mColumns) throw new IllegalArgumentException("column=" + column);
+        setLineWrapTextEnd(findStartOfColumn(column));
+    }
+
     /** Note that the column may end of second half of wide character. */
     public int findStartOfColumn(int column) {
         if (column == mColumns) return getSpaceUsed();
@@ -247,6 +262,7 @@ public final class TerminalRow {
         mSpaceUsed = (short) mColumns;
         mHasNonOneWidthOrSurrogateChars = false;
         mLineWrap = false;
+        mLineWrapTextEnd = -1;
         invalidateScanCaches();
     }
 
@@ -254,6 +270,7 @@ public final class TerminalRow {
     public void setChar(int columnToSet, int codePoint, long style) {
         if (columnToSet  < 0 || columnToSet >= mStyle.length)
             throw new IllegalArgumentException("TerminalRow.setChar(): columnToSet=" + columnToSet + ", codePoint=" + codePoint + ", style=" + style);
+        if (mLineWrap) mLineWrapTextEnd = -1;
 
         mStyle[columnToSet] = style;
 

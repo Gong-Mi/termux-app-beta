@@ -9,6 +9,7 @@ public final class TerminalRenderRow {
     private final int columns;
     private final long[] styles;
     private final boolean lineWrap;
+    private final int lineWrapTextEnd;
     /** Lazily built on first selection query: columnStarts[c] = char index of first char in column c. */
     private volatile int[] columnStarts;
 
@@ -21,6 +22,7 @@ public final class TerminalRenderRow {
             this.styles[column] = source.getStyle(column);
         }
         this.lineWrap = source.mLineWrap;
+        this.lineWrapTextEnd = source.getLineWrapTextEnd();
     }
 
     private int[] getOrBuildColumnStarts() {
@@ -90,6 +92,11 @@ public final class TerminalRenderRow {
 
     public boolean isLineWrapped() {
         return lineWrap;
+    }
+
+    /** Character index after the actual text retained before this row's soft wrap. */
+    public int getLineWrapTextEnd() {
+        return lineWrapTextEnd;
     }
 
     /**
