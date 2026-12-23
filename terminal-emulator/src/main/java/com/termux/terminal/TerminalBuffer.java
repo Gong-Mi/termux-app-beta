@@ -166,7 +166,8 @@ public final class TerminalBuffer {
         // is called with y=5, then y1 would be set to 4 and y2 would be set to 6.
         int y1 = y;
         int y2 = y;
-        while (y1 > 0 && !getSelectedText(0, y1 - 1, mColumns, y, true, true).contains("\n")) {
+        while (y1 > -getActiveTranscriptRows()
+                && !getSelectedText(0, y1 - 1, mColumns, y, true, true).contains("\n")) {
             y1--;
         }
         while (y2 < mScreenRows && !getSelectedText(0, y, mColumns, y2 + 1, true, true).contains("\n")) {
@@ -175,8 +176,12 @@ public final class TerminalBuffer {
 
         // Get the text for the whole wrapped line
         String text = getSelectedText(0, y1, mColumns, y2, true, true);
-        // The index of x in text
-        int textOffset = (y - y1) * mColumns + x;
+        // Map the display column to the UTF-16 index in the joined text.
+        TerminalRow row = mLines[externalToInternalRow(y)];
+        int textOffset = row.findStartOfColumn(x);
+        if (y > y1) {
+            textOffset += getSelectedText(0, y1, mColumns, y - 1, true, true).length();
+        }
 
         if (textOffset >= text.length()) {
           // The click was to the right of the last word on the line, so
