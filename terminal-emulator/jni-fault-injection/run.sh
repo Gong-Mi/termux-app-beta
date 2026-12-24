@@ -10,7 +10,7 @@ source "$REPO/terminal-emulator/session-art-behavior/host-test-common.sh"
 th_harness_init "$HARNESS_NAME"
 SOURCE_PATH="terminal-emulator/src/main/jni/termux.c"
 RED_REF="${RED_REF:-2cabd33f}"
-GREEN_REF="${GREEN_REF:-4df66f70}"
+GREEN_REF="${GREEN_REF:-HEAD}"
 TARGET="aarch64-unknown-linux-android$COMPILE_SDK_VERSION"
 ASAN_DIR="$(dirname "$ASAN_RUNTIME")"
 CANARY_CLASS=com.termux.harness.HarnessCanary
@@ -76,7 +76,7 @@ printf 'clang=%s ASAN_RUNTIME=%s\n' "$CC" "$ASAN_RUNTIME"
 repo_root="$(GIT_OPTIONAL_LOCKS=0 git -C "$REPO" rev-parse --show-toplevel 2>&1)"
 [[ "$repo_root" == "$REPO" ]] || { printf 'FAIL | repository root mismatch: %s\n' "$repo_root"; exit 2; }
 th_build_canary "$RUN_DIR" "$HERE/src/canary/com/termux/harness/HarnessCanary.java" 26
-th_run_canary "$RUN_DIR" "$HARNESS_NAME" "$CANARY_CLASS" "$RUN_DIR/native:$PREFIX_DIR/lib"
+th_run_canary "$RUN_DIR" "$HARNESS_NAME" "$CANARY_CLASS" "$RUN_DIR/native"
 cat "$RUN_DIR/canary.receipt"
 
 red_commit="$(GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 git -C "$REPO" rev-parse --verify "$RED_REF^{commit}" 2>/dev/null || true)"

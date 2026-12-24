@@ -311,8 +311,18 @@ th_run_app_process() {
     local run_dir="$1" classpath="$2" library_path="$3" receipt="$4" log="$5" seconds="$6"
     shift 6
     mkdir -p "$run_dir/android-data/dalvik-cache/arm64" "$run_dir/tmp" "$run_dir/home"
-    "$TIMEOUT" -k 5s "${seconds}s" env \
-        -u LD_PRELOAD -u JAVA_TOOL_OPTIONS -u _JAVA_OPTIONS \
+    # Allowlist, not denylist: the ART child must not depend on the caller's
+    # shell (e.g. a global LD_LIBRARY_PATH=$PREFIX/lib from ~/.bashrc, preload
+    # hooks, or exported secrets). Only the init-provided runtime classpaths
+    # are passed through; everything else is set explicitly below.
+    local -a passthrough=()
+    local name
+    for name in BOOTCLASSPATH DEX2OATBOOTCLASSPATH SYSTEMSERVERCLASSPATH \
+            STANDALONE_SYSTEMSERVER_JARS EXTERNAL_STORAGE ANDROID_STORAGE ANDROID_ASSETS; do
+        [[ -n "${!name:-}" ]] && passthrough+=("$name=${!name}")
+    done
+    "$TIMEOUT" -k 5s "${seconds}s" env -i \
+        "${passthrough[@]}" \
         ANDROID_ROOT=/system \
         ANDROID_DATA="$run_dir/android-data" \
         ANDROID_RUNTIME_ROOT=/apex/com.android.runtime \
